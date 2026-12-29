@@ -371,6 +371,30 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         await b.save_voice_option(self.g.id, "roles", [])
         self.assertFalse(b.staff(self.i.user))
 
+    async def test_value_announcement_channels(self):
+        panel = b.ValueSetupView(self.g.id)
+        rows = panel.to_components()
+        for row in rows[:2]:
+            self.assertEqual(set(row["components"][0]["channel_types"]), {0, 5})
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id, channel.type = 99342, discord.ChannelType.news
+        self.g.get_channel.return_value = channel
+        with patch.object(b, "scan_signs_channel_history", new=AsyncMock(return_value=(0, 0))) as scan:
+            for select in (panel.select_val_channel, panel.select_signs_channel):
+                select._values = [channel]
+                await select.callback(self.i)
+            scan.assert_awaited_once_with(channel)
+        b.SETTINGS_CACHE.pop(self.g.id, None)
+        settings = b.get_guild_settings(self.g.id)
+        self.assertEqual(settings["value_channel_id"], channel.id)
+        self.assertEqual(settings["signs_channel_id"], channel.id)
+        self.i.user.display_avatar = NS(url="https://example.com/avatar.png")
+        channel.send = AsyncMock(return_value=NS(jump_url="https://discord.com/"))
+        changes = [{"name": "Test", "trend": "up", "lines": ["10 -> 20"]}]
+        with patch.object(b, "parse_and_apply_value_changelog", return_value=changes):
+            await b.ValueChangelogModal().on_submit(self.i)
+        channel.send.assert_awaited_once()
+
     def test_regressions(self):
         for value in ("-10", "1e999", "inf", "NaN", "9" * 500):
             self.assertIsNone(b.parse_numeric_value(value))

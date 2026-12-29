@@ -6904,8 +6904,8 @@ class ValueSetupView(SafeView):
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
-        channel_types=[discord.ChannelType.text],
-        placeholder="📊 Select Value Changes Channel...",
+        channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+        placeholder="📊 Value Changes • Text or Announcement",
         row=0,
     )
     async def select_val_channel(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
@@ -6917,8 +6917,8 @@ class ValueSetupView(SafeView):
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
-        channel_types=[discord.ChannelType.text],
-        placeholder="✍️ Select Signs Value Channel (Auto-Scans History)...",
+        channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+        placeholder="✍️ Signs Value • Text or Announcement (Auto-Scan)",
         row=1,
     )
     async def select_signs_channel(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
@@ -7400,10 +7400,12 @@ class ControlPanelView(SafeView):
         s = get_guild_settings(interaction.guild.id)
         mgr_ids = get_value_manager_role_ids(interaction.guild.id)
         mgr_display = ", ".join(f"<@&{rid}>" for rid in mgr_ids) if mgr_ids else "`Default (Manage Messages / Admin)`"
+        value_ch_txt = f"<#{s['value_channel_id']}>" if s.get("value_channel_id") else "`Not Set`"
         signs_ch_txt = f"<#{s['signs_channel_id']}>" if s.get("signs_channel_id") else "`Not Set`"
         await interaction.response.send_message(
             f"💎 **Value List & Partner Signs System**\n"
             f"• **Website:** {s['value_list_url']} (`{len(VALUE_ITEMS_CACHE)}` units)\n"
+            f"• **Value Changes Channel:** {value_ch_txt}\n"
             f"• **Signs Channel (Full-History Auto-Scanner):** {signs_ch_txt} (`{len(SIGN_PARTNERS_CACHE)}` partners)\n"
             f"• **Allowed Team Roles:** {mgr_display}\n\n"
             "Select channels, roles, or post the pinned Value & Sign Hub below:",
