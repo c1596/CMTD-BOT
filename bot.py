@@ -6,7 +6,7 @@ import html as html_lib
 import time
 import asyncio
 import sqlite3
-import subprocess
+
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List, Tuple, Set, Union
 
@@ -17,23 +17,16 @@ except Exception:
     MSK_TZ = timezone(timedelta(hours=3))
 
 # -------------------------------------------------------------
-# 1. Dependency Check & Environment Setup
-# -------------------------------------------------------------
-try:
-    import discord
-    from discord import app_commands
-    from discord.ext import commands, tasks
-except ImportError:
-    print("[Setup] Installing discord.py...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--upgrade", "discord.py"])
-    import discord
-    from discord import app_commands
-    from discord.ext import commands, tasks
+import math
+import weakref
+import json
+from urllib.parse import urlsplit
+from contextlib import closing
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+import aiohttp
 
-try:
-    import aiohttp
-except ImportError:
-    aiohttp = None
 
 try:
     from dotenv import load_dotenv
@@ -85,7 +78,7 @@ CLAN_TAG_CHECK_COOLDOWNS: Dict[int, float] = {}
 
 # Temporary Voice RAM State (Deletes only when empty or closed by owner)
 TEMP_VOICE_CACHE: Dict[int, Dict[str, Any]] = {}
-VOICE_CREATE_COOLDOWNS: Dict[int, float] = {}
+
 
 WFL_EMOJI_NAMES = ("w1_win", "w1_fair", "w1_lose")
 POLL_NUM_EMOJIS = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣")
@@ -108,16 +101,50 @@ LFG_MODIFIERS: List[Tuple[str, str]] = [
 ]
 
 
-def get_db() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=15.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA cache_size=-16000;")
-    return conn
+import threading
+from functools import wraps
+cache_write_lock = threading.RLock()
+
+
+def serialized(fn):
+    @wraps(fn)
+    def wrapped(*args,**kwargs):
+        with cache_write_lock:
+            return fn(*args,**kwargs)
+    return wrapped
+
+
+class ClosingDB(sqlite3.Connection):
+    def __exit__(self,*args):
+        try:
+            return super().__exit__(*args)
+        finally:
+            self.close()
+
+
+def get_db():
+    db = sqlite3.connect(DB_PATH,timeout=8,factory=ClosingDB)
+    db.execute("PRAGMA synchronous=NORMAL")
+    return db
+
+
+def check_and_update_schema():
+    with closing(sqlite3.connect(DB_PATH,timeout=8)) as db:
+        tables = {x[0] for x in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if tables and "vc_state" not in tables:
+            path = DB_PATH + ".pre-jtc-" + str(time.time_ns()) + ".bak"
+            with closing(sqlite3.connect(path+".tmp")) as dest:
+                db.backup(dest)
+                if dest.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                    raise RuntimeError("Backup verification failed")
+            os.replace(path+".tmp",path)
+        db.execute("PRAGMA journal_mode=WAL")
+    init_db()
 
 
 def init_db():
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         c = conn.cursor()
         c.execute(
             """
@@ -423,12 +450,12 @@ def init_db():
         if "remind_before" in ev_cols:
             c.execute(
                 "UPDATE scheduled_events SET remind_minutes = COALESCE(remind_before, 10) "
-                "WHERE remind_minutes IS NULL"
+                f"WHERE {1 if 'remind_minutes' not in ev_cols else 0} OR remind_minutes IS NULL"
             )
         if "is_started" in ev_cols:
             c.execute(
                 "UPDATE scheduled_events SET started = COALESCE(is_started, 0) "
-                "WHERE started IS NULL"
+                f"WHERE {1 if 'started' not in ev_cols else 0} OR started IS NULL"
             )
         c.execute(
             """
@@ -502,11 +529,15 @@ def init_db():
             )
             """
         )
+        c.execute("CREATE TABLE IF NOT EXISTS vc_state(key TEXT PRIMARY KEY,data TEXT NOT NULL)")
+        c.execute("CREATE INDEX IF NOT EXISTS lfg_by_voice ON lfg_posts(voice_channel_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS poll_due ON polls(is_closed,ends_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS event_due ON scheduled_events(started,start_ts)")
         conn.commit()
     print(f"[Database] Ready (WAL Mode) at: {DB_PATH}")
 
 
-init_db()
+check_and_update_schema()
 
 
 def get_bot_meta(key: str) -> str:
@@ -570,10 +601,11 @@ def get_guild_settings(guild_id: int) -> Dict[str, Any]:
         return data
 
 
+@serialized
 def update_guild_settings(guild_id: int, **kwargs):
     current = dict(get_guild_settings(guild_id))
     current.update(kwargs)
-    SETTINGS_CACHE[guild_id] = current
+
     with get_db() as conn:
         c = conn.cursor()
         c.execute(
@@ -634,6 +666,7 @@ def update_guild_settings(guild_id: int, **kwargs):
             ),
         )
         conn.commit()
+    SETTINGS_CACHE[guild_id] = current
 
 
 def get_value_manager_role_ids(guild_id: int) -> List[int]:
@@ -803,14 +836,16 @@ def build_aliases_for_unit(name: str, existing_aliases: str = "") -> str:
 
 
 def rebuild_alias_map():
-    VALUE_ALIAS_MAP.clear()
+    global VALUE_ALIAS_MAP
+    aliases_new = {}
     for item_key, item in VALUE_ITEMS_CACHE.items():
         for alias in item.get("aliases", "").split(","):
             a_clean = normalize_unit_key(alias)
             if a_clean and a_clean != item_key:
-                VALUE_ALIAS_MAP[a_clean] = item_key
+                aliases_new[a_clean] = item_key
     for item_key in VALUE_ITEMS_CACHE:
-        VALUE_ALIAS_MAP[item_key] = item_key
+        aliases_new[item_key] = item_key
+    VALUE_ALIAS_MAP = aliases_new
 
 
 def reload_value_cache():
@@ -873,13 +908,15 @@ seed_initial_values_if_empty()
 
 # --- Partner Signs Cache & Full-History Parser ---
 def rebuild_sign_alias_map():
-    SIGN_ALIAS_MAP.clear()
+    global SIGN_ALIAS_MAP
+    aliases_new = {}
     for p_key, partner in SIGN_PARTNERS_CACHE.items():
-        SIGN_ALIAS_MAP[p_key] = p_key
+        aliases_new[p_key] = p_key
         for alias in partner.get("aliases", "").split(","):
             a_clean = normalize_unit_key(alias)
             if a_clean:
-                SIGN_ALIAS_MAP[a_clean] = p_key
+                aliases_new[a_clean] = p_key
+    SIGN_ALIAS_MAP = aliases_new
 
 
 def reload_sign_cache():
@@ -955,6 +992,7 @@ def find_sign_partner(query: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+@serialized
 def delete_sign_partner(query: str) -> Optional[Dict[str, Any]]:
     target = find_sign_partner(query)
     if not target:
@@ -984,20 +1022,38 @@ def normalize_sign_value_str(raw: str) -> str:
     return s
 
 
+def safe_numbers(text):
+    if re.search(r"(?:^|[^\d\s]\s*)[-−]\s*\d|(?:nan|inf)|\d[eE][+-]?\d",text,re.I) or text.lstrip().startswith(("-", "−")):
+        return []
+    nums = [float(x.replace(",","")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?",text)]
+    return nums if all(math.isfinite(x) and x<=1e20 for x in nums) else []
+
+
+def valid_site(url):
+    try:
+        u = urlsplit(url)
+        hosts = {"cameraman-td.vaultedvaluesx.com", *os.getenv("VALUE_ALLOWED_HOSTS","").lower().split(",")}
+        return bool(u.hostname and u.scheme=="https" and u.hostname in hosts and not u.username
+                    and not u.password and u.port in (None,443) and "\\" not in url)
+    except ValueError:
+        return False
+
+
 def parse_sign_percentage_range(sign_str: str) -> Tuple[Optional[float], Optional[float], bool]:
     if not sign_str:
         return 0.0, 0.0, False
     low = sign_str.strip().lower()
     if "o/c" in low or low == "oc":
         return None, None, True
-    nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", low)]
+    nums = safe_numbers(low)
     if not nums:
         return 0.0, 0.0, False
     if len(nums) >= 2 and any(sep in low for sep in ("-", "–", "to")):
-        return nums[0], nums[1], False
+        return min(nums[:2]), max(nums[:2]), False
     return nums[0], nums[0], False
 
 
+@serialized
 def upsert_sign_partner(
     display_name: str,
     roblox_username: str = "",
@@ -1322,14 +1378,19 @@ async def scan_signs_channel_history(channel: discord.TextChannel) -> Tuple[int,
     messages_scanned = 0
     updated_partners: Set[str] = set()
     try:
-        async for msg in channel.history(limit=None, oldest_first=True):
+        cursor_key = f"sign_history:{channel.id}"
+        last = await asyncio.to_thread(get_bot_meta,cursor_key)
+        after = discord.Object(int(last)) if last.isdecimal() else None
+        latest = 0
+        async for msg in channel.history(limit=None, oldest_first=True,after=after):
+            latest = msg.id
             if bot.user and msg.author.id == bot.user.id:
                 continue
             full_text = _collect_message_full_text(msg)
             if not full_text.strip():
                 continue
             messages_scanned += 1
-            parsed = parse_and_apply_sign_changelog(
+            parsed = await asyncio.to_thread(parse_and_apply_sign_changelog,
                 full_text,
                 guild=channel.guild,
                 mentions=list(msg.mentions),
@@ -1337,8 +1398,10 @@ async def scan_signs_channel_history(channel: discord.TextChannel) -> Tuple[int,
             )
             for entry in parsed:
                 updated_partners.add(entry["name"])
+        if latest:
+            await asyncio.to_thread(set_bot_meta,cursor_key,str(latest))
     except Exception as e:
-        print(f"[SignsSync] Error scanning #{channel.name}: {e}")
+        print(f"[SignsSync] Error scanning #{channel.name}: {type(e).__name__}")
     return messages_scanned, len(updated_partners)
 
 
@@ -1361,7 +1424,7 @@ def build_sign_partners_embed(guild: Optional[discord.Guild]) -> discord.Embed:
     if len(desc_body) > 3700:
         desc_body = desc_body[:3690] + "\n*...and more*"
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title="✍️ Official Partner Sign Values",
         description=(
             "You can type any partner's Discord name or Roblox username in `/value` or `/calc` (e.g. `Whatenix Pharaoh` or `2x TTD_OnlyMy UTTV`):\n\n"
@@ -1427,6 +1490,7 @@ def find_value_item(query: str, strict_exact: bool = False) -> Optional[Dict[str
     return None
 
 
+@serialized
 def add_custom_unit_alias(unit_query: str, new_alias: str) -> Optional[Dict[str, Any]]:
     target = find_value_item(unit_query)
     if not target:
@@ -1451,6 +1515,7 @@ def add_custom_unit_alias(unit_query: str, new_alias: str) -> Optional[Dict[str,
     return target
 
 
+@serialized
 def delete_value_item(query: str) -> Optional[Dict[str, Any]]:
     q = normalize_unit_key(query)
     if not q:
@@ -1476,6 +1541,7 @@ def delete_value_item(query: str) -> Optional[Dict[str, Any]]:
     return target
 
 
+@serialized
 def upsert_value_item(
     name: str,
     category: Optional[str] = None,
@@ -1711,6 +1777,8 @@ def _parse_and_apply_website_html(raw_html: str) -> Tuple[int, int]:
 
 async def sync_value_list_from_website(url: str = DEFAULT_VALUE_LIST_URL) -> Tuple[int, int]:
     global LAST_VALUE_WEB_SYNC, LAST_VALUE_SYNC_STATS, VALUE_SYNC_IN_PROGRESS
+    if not valid_site(url):
+        return 0, 0
     if VALUE_SYNC_IN_PROGRESS:
         return LAST_VALUE_SYNC_STATS["checked"], LAST_VALUE_SYNC_STATS["changed"]
 
@@ -1722,10 +1790,15 @@ async def sync_value_list_from_website(url: str = DEFAULT_VALUE_LIST_URL) -> Tup
     try:
         sep = "&" if "?" in url else "?"
         bust_url = f"{url}{sep}_t={int(time.time() // 30)}"
-        async with session.get(bust_url) as resp:
+        async with session.get(bust_url,allow_redirects=False) as resp:
             if resp.status != 200:
                 return 0, 0
-            raw_html = await resp.text()
+            buffer = bytearray()
+            async for chunk in resp.content.iter_chunked(65536):
+                buffer.extend(chunk)
+                if len(buffer)>8*1024*1024:
+                    return 0,0
+            raw_html = buffer.decode("utf8","replace")
 
         checked, changed = await asyncio.to_thread(_parse_and_apply_website_html, raw_html)
         now_f = time.time()
@@ -1738,6 +1811,7 @@ async def sync_value_list_from_website(url: str = DEFAULT_VALUE_LIST_URL) -> Tup
         LAST_VALUE_WEB_SYNC = time.time()
         return 0, 0
     finally:
+        LAST_VALUE_WEB_SYNC = time.time()
         VALUE_SYNC_IN_PROGRESS = False
 
 
@@ -1747,7 +1821,7 @@ def parse_numeric_value(val_str: str) -> Optional[float]:
     cleaned = val_str.strip().lower()
     if cleaned in ("o/c", "oc", "n/a", "none", "tbd", "?"):
         return None
-    nums = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", cleaned)]
+    nums = safe_numbers(cleaned)
     if not nums:
         return None
     if len(nums) >= 2 and any(sep in cleaned for sep in ("–", "-", "to")):
@@ -1761,11 +1835,11 @@ def parse_value_range(val_str: str) -> Tuple[Optional[float], Optional[float], b
     cleaned = val_str.strip().lower()
     if "o/c" in cleaned or cleaned == "oc":
         return None, None, True
-    nums = [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", cleaned)]
+    nums = safe_numbers(cleaned)
     if not nums:
         return None, None, False
     if len(nums) >= 2 and any(sep in cleaned for sep in ("–", "-", "to")):
-        return nums[0], nums[1], False
+        return min(nums[:2]), max(nums[:2]), False
     return nums[0], nums[0], False
 
 
@@ -2085,7 +2159,7 @@ def build_trade_comparison_embed(
         out.append(f"\n**Total Value:** `{format_trade_side_total(side)}`")
         return "\n".join(out)
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title="⚖️ Trade Value Comparison",
         description=f"Calculated for {user.mention}\n{diff_summary}",
         color=0x5865F2,
@@ -2109,7 +2183,89 @@ def build_trade_comparison_embed(
     return embed
 
 
-class TradeCalcResultView(discord.ui.View):
+def report(where,exc):
+    print(f"[{datetime.now(MSK_TZ):%Y-%m-%d %H:%M:%S} MSK] {where} {type(exc).__name__}")
+
+
+async def failure(i,exc):
+    exc = getattr(exc,"original",exc)
+    if not isinstance(exc,RoomError):
+        report("interaction",exc)
+    msg = str(exc) if isinstance(exc,RoomError) else "Action failed. Check permissions and try again."
+    try:
+        if i.response.is_done():
+            await i.followup.send(msg[:1900],ephemeral=True)
+        else:
+            await i.response.send_message(msg[:1900],ephemeral=True)
+    except (discord.HTTPException,discord.InteractionResponded):
+        pass
+
+
+class SafeView(discord.ui.View):
+    async def interaction_check(self,i):
+        if not i.guild:
+            await i.response.send_message("Use this in a server.",ephemeral=True)
+            return False
+        if isinstance(self,(ControlPanelView,TempVoiceSetupView,AntiScamSetupView,ValueSetupView,LockdownSetupView)):
+            require(i.user.guild_permissions.administrator,"Administrator access required.")
+        if isinstance(self,(ReactionRoleBuilderView,ReactionRoleRequiredView,ReactionRoleQuickEmojiSelectView)):
+            require(i.permissions.manage_roles,"Manage Roles required.")
+        return True
+
+    async def on_error(self,interaction,error,item):
+        await failure(interaction,error)
+
+
+class SafeModal(discord.ui.Modal):
+    def __init__(self,**opts):
+        opts.setdefault("timeout",300)
+        super().__init__(**opts)
+
+    async def on_error(self,interaction,error):
+        await failure(interaction,error)
+
+
+def safe_role(role,actor=None):
+    if not role or not role.is_assignable() or is_staff_or_bot_role(role.guild,role):
+        return False
+    if role.permissions.manage_roles or role.permissions.manage_guild or role.id in STAFF_ROLES or role.permissions.manage_webhooks:
+        return False
+    return actor is None or actor.id==role.guild.owner_id or actor.top_role>role
+
+
+class GuildTree(app_commands.CommandTree):
+    async def interaction_check(self,i):
+        if not i.guild:
+            await i.response.send_message("Use this command in a server.",ephemeral=True)
+            return False
+        return True
+
+
+class SizedEmbed(discord.Embed):
+    def to_dict(self):
+        data = super().to_dict()
+        budget = 6000
+        def trim(obj,key,limit):
+            nonlocal budget
+            if key in obj:
+                obj[key] = str(obj[key])[:min(limit,budget)]
+                budget -= len(obj[key])
+        trim(data,"title",256)
+        trim(data.get("author",{}),"name",256)
+        trim(data,"description",4096)
+        fields = []
+        for field in data.get("fields",[])[:25]:
+            trim(field,"name",256)
+            trim(field,"value",1024)
+            if field.get("name") and field.get("value"):
+                fields.append(field)
+        if "fields" in data:
+            data["fields"] = fields
+        trim(data.get("footer",{}),"text",2048)
+        return data
+
+
+class TradeCalcResultView(SafeView):
     def __init__(self, author_id: int, give_raw: str, get_raw: str):
         super().__init__(timeout=300)
         self.author_id = author_id
@@ -2133,7 +2289,7 @@ class TradeCalcResultView(discord.ui.View):
         )
 
 
-class TradeCalcModal(discord.ui.Modal, title="CMTD Trade Calculator"):
+class TradeCalcModal(SafeModal, title="CMTD Trade Calculator"):
     give_input = discord.ui.TextInput(
         label="You Give (Units / Partner Signs)",
         style=discord.TextStyle.paragraph,
@@ -2234,7 +2390,7 @@ def build_unit_value_embed(
     if partner:
         title_str += f" [✍️ {partner['display_name']}]"
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title=title_str,
         color=color,
         timestamp=datetime.fromtimestamp(item["updated_at"], tz=timezone.utc),
@@ -2299,7 +2455,7 @@ def build_top_values_embed(guild: Optional[discord.Guild]) -> discord.Embed:
             f"• Demand: `{it['demand_text']}` • *{it['stability_text']}*"
         )
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title="🏆 Top 15 Highest Value Units",
         description="\n".join(lines) if lines else "*No units tracked yet.*",
         color=0xF1C40F,
@@ -2332,7 +2488,7 @@ def build_recent_value_changes_embed(guild: Optional[discord.Guild]) -> discord.
     last_ts = LAST_VALUE_SYNC_STATS.get("ts", 0)
     sync_line = f"Last website check: <t:{last_ts}:R> (auto-checks every **2 min**)" if last_ts else "Auto-checks every **2 min**"
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title="📈 Recent Value & Sign Changes",
         description=f"{sync_line}\n\n" + ("\n".join(lines) if lines else "*No recent changes recorded yet.*"),
         color=0x2ECC71,
@@ -2355,7 +2511,7 @@ def get_value_post_vote_counts(message_id: int) -> Tuple[int, int]:
     return up, down
 
 
-class ValueChangelogVoteView(discord.ui.View):
+class ValueChangelogVoteView(SafeView):
     def __init__(self, up_count: int = 0, down_count: int = 0):
         super().__init__(timeout=None)
         total = up_count + down_count
@@ -2385,28 +2541,34 @@ class ValueChangelogVoteView(discord.ui.View):
         msg_id = interaction.message.id
         user_id = interaction.user.id
 
-        with get_db() as conn:
-            c = conn.cursor()
-            c.execute(
-                "SELECT vote FROM value_post_votes WHERE message_id = ? AND user_id = ?",
-                (msg_id, user_id),
-            )
-            row = c.fetchone()
-            if row and row[0] == vote_val:
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        def vote_value_db():
+            with get_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                c = conn.cursor()
                 c.execute(
-                    "DELETE FROM value_post_votes WHERE message_id = ? AND user_id = ?",
+                    "SELECT vote FROM value_post_votes WHERE message_id = ? AND user_id = ?",
                     (msg_id, user_id),
                 )
-                feedback = "➖ Your feedback vote was removed."
-            else:
-                c.execute(
-                    "INSERT OR REPLACE INTO value_post_votes (message_id, user_id, vote) VALUES (?, ?, ?)",
-                    (msg_id, user_id, vote_val),
-                )
-                feedback = "👍 Voted **W Changes**!" if vote_val == 1 else "👎 Voted **L Changes**!"
-            conn.commit()
+                row = c.fetchone()
+                if row and row[0] == vote_val:
+                    c.execute(
+                        "DELETE FROM value_post_votes WHERE message_id = ? AND user_id = ?",
+                        (msg_id, user_id),
+                    )
+                    feedback = "➖ Your feedback vote was removed."
+                else:
+                    c.execute(
+                        "INSERT OR REPLACE INTO value_post_votes (message_id, user_id, vote) VALUES (?, ?, ?)",
+                        (msg_id, user_id, vote_val),
+                    )
+                    feedback = "👍 Voted **W Changes**!" if vote_val == 1 else "👎 Voted **L Changes**!"
+                conn.commit()
+            return feedback
+        feedback = await asyncio.to_thread(vote_value_db)
 
-        await interaction.response.send_message(feedback, ephemeral=True)
+
+        await interaction.followup.send(feedback, ephemeral=True)
         schedule_debounced_value_vote_refresh(interaction.message)
 
     async def on_vote_up(self, interaction: discord.Interaction):
@@ -2425,7 +2587,7 @@ def schedule_debounced_value_vote_refresh(message: discord.Message):
     async def _worker():
         await asyncio.sleep(1.5)
         try:
-            up, down = get_value_post_vote_counts(msg_id)
+            up, down = await asyncio.to_thread(get_value_post_vote_counts,msg_id)
             await message.edit(view=ValueChangelogVoteView(up_count=up, down_count=down))
         except Exception:
             pass
@@ -2445,7 +2607,7 @@ def get_sign_post_vote_counts(message_id: int) -> Tuple[int, int]:
     return up, down
 
 
-class SignChangelogVoteView(discord.ui.View):
+class SignChangelogVoteView(SafeView):
     def __init__(self, up_count: int = 0, down_count: int = 0):
         super().__init__(timeout=None)
         total = up_count + down_count
@@ -2475,28 +2637,34 @@ class SignChangelogVoteView(discord.ui.View):
         msg_id = interaction.message.id
         user_id = interaction.user.id
 
-        with get_db() as conn:
-            c = conn.cursor()
-            c.execute(
-                "SELECT vote FROM sign_post_votes WHERE message_id = ? AND user_id = ?",
-                (msg_id, user_id),
-            )
-            row = c.fetchone()
-            if row and row[0] == vote_val:
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        def vote_sign_db():
+            with get_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                c = conn.cursor()
                 c.execute(
-                    "DELETE FROM sign_post_votes WHERE message_id = ? AND user_id = ?",
+                    "SELECT vote FROM sign_post_votes WHERE message_id = ? AND user_id = ?",
                     (msg_id, user_id),
                 )
-                feedback = "➖ Your vote was removed."
-            else:
-                c.execute(
-                    "INSERT OR REPLACE INTO sign_post_votes (message_id, user_id, vote) VALUES (?, ?, ?)",
-                    (msg_id, user_id, vote_val),
-                )
-                feedback = "✅ Voted **W Sign**!" if vote_val == 1 else "❌ Voted **L Sign**!"
-            conn.commit()
+                row = c.fetchone()
+                if row and row[0] == vote_val:
+                    c.execute(
+                        "DELETE FROM sign_post_votes WHERE message_id = ? AND user_id = ?",
+                        (msg_id, user_id),
+                    )
+                    feedback = "➖ Your vote was removed."
+                else:
+                    c.execute(
+                        "INSERT OR REPLACE INTO sign_post_votes (message_id, user_id, vote) VALUES (?, ?, ?)",
+                        (msg_id, user_id, vote_val),
+                    )
+                    feedback = "✅ Voted **W Sign**!" if vote_val == 1 else "❌ Voted **L Sign**!"
+                conn.commit()
+            return feedback
+        feedback = await asyncio.to_thread(vote_sign_db)
 
-        await interaction.response.send_message(feedback, ephemeral=True)
+
+        await interaction.followup.send(feedback, ephemeral=True)
         schedule_debounced_sign_vote_refresh(interaction.message)
 
     async def on_vote_up(self, interaction: discord.Interaction):
@@ -2515,7 +2683,7 @@ def schedule_debounced_sign_vote_refresh(message: discord.Message):
     async def _worker():
         await asyncio.sleep(1.5)
         try:
-            up, down = get_sign_post_vote_counts(msg_id)
+            up, down = await asyncio.to_thread(get_sign_post_vote_counts,msg_id)
             await message.edit(view=SignChangelogVoteView(up_count=up, down_count=down))
         except Exception:
             pass
@@ -2525,7 +2693,7 @@ def schedule_debounced_sign_vote_refresh(message: discord.Message):
     SIGN_VOTE_UPDATE_TASKS[msg_id] = asyncio.create_task(_worker())
 
 
-class QuickValueLookupModal(discord.ui.Modal, title="Check Unit Value"):
+class QuickValueLookupModal(SafeModal, title="Check Unit Value"):
     unit_input = discord.ui.TextInput(
         label="Unit or Partner Sign + Unit",
         style=discord.TextStyle.short,
@@ -2547,7 +2715,7 @@ class QuickValueLookupModal(discord.ui.Modal, title="Check Unit Value"):
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
-class ValueHubView(discord.ui.View):
+class ValueHubView(SafeView):
     def __init__(self, site_url: str = DEFAULT_VALUE_LIST_URL):
         super().__init__(timeout=None)
         self.add_item(
@@ -2633,7 +2801,7 @@ class ValueHubView(discord.ui.View):
 
     async def on_recent_click(self, interaction: discord.Interaction):
         site_url = get_guild_settings(interaction.guild.id)["value_list_url"] if interaction.guild else DEFAULT_VALUE_LIST_URL
-        embed = build_recent_value_changes_embed(interaction.guild)
+        embed = await asyncio.to_thread(build_recent_value_changes_embed,interaction.guild)
         view = build_link_view("Open Full Value List", site_url)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
@@ -2877,26 +3045,27 @@ async def handle_antiscam_check(message: discord.Message, settings: Dict[str, An
 
     try:
         await message.delete()
-    except Exception:
-        pass
+        deletion = "Message deleted."
+    except discord.HTTPException:
+        deletion = "Message removal failed."
 
     timeout_mins = settings.get("antiscam_timeout_mins", 60)
-    action_note = "Message deleted."
+    action_note = deletion
     if timeout_mins and timeout_mins > 0:
         try:
             await message.author.timeout(
                 timedelta(minutes=timeout_mins),
                 reason=f"Anti-Scam Shield: phishing domain ({bad_domain})",
             )
-            action_note = f"Message deleted + **{timeout_mins}m timeout** applied."
+            action_note = f"{deletion} **{timeout_mins}m timeout** applied."
         except Exception:
-            action_note = "Message deleted (missing permission to timeout member)."
+            action_note = deletion + " Timeout failed."
 
     log_ch_id = settings.get("antiscam_log_channel_id")
     if log_ch_id:
         log_ch = message.guild.get_channel(log_ch_id)
         if isinstance(log_ch, discord.TextChannel):
-            embed = discord.Embed(
+            embed = SizedEmbed(
                 title="🛡️ Anti-Scam Shield Triggered",
                 color=0xE74C3C,
                 timestamp=datetime.now(timezone.utc),
@@ -2928,7 +3097,7 @@ async def check_and_sync_member_clan_tag(member: discord.Member, settings: Dict[
     if not role_id:
         return
     role = member.guild.get_role(role_id)
-    if not role or not member.guild.me or member.guild.me.top_role <= role:
+    if not safe_role(role) or not member.guild.me or member.guild.me.top_role <= role:
         return
 
     now = time.time()
@@ -2957,6 +3126,11 @@ async def check_and_sync_member_clan_tag(member: discord.Member, settings: Dict[
 # -------------------------------------------------------------
 # 7. Bot Client Initialization & Persistent Views Setup
 # -------------------------------------------------------------
+def warm_settings():
+    for gid, in sql("SELECT guild_id FROM guild_settings"):
+        get_guild_settings(gid)
+
+
 class CommunityBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
@@ -2969,14 +3143,19 @@ class CommunityBot(commands.Bot):
             command_prefix="!",
             intents=intents,
             help_command=None,
+            tree_cls=GuildTree,
+            allowed_mentions=discord.AllowedMentions.none(),
             max_messages=2500,
         )
 
     async def setup_hook(self):
+        await asyncio.to_thread(warm_settings)
         self.add_view(ValueChangelogVoteView())
         self.add_view(SignChangelogVoteView())
         self.add_view(ValueHubView())
-        self.add_view(VoiceKeepAliveView())
+        self.add_view(KnockView())
+        if not voice_sweep.is_running():
+            voice_sweep.start()
         self.add_view(VoiceControlView())
         self.add_view(PollView())
         self.add_view(EventFollowView())
@@ -2985,6 +3164,12 @@ class CommunityBot(commands.Bot):
 
     async def close(self):
         global HTTP_SESSION
+        for task in (voice_sweep,background_scheduler):
+            task.cancel()
+        for pool in (WFL_WORKERS,REFRESH,POLL_UPDATE_TASKS,SIGN_VOTE_UPDATE_TASKS,VALUE_VOTE_UPDATE_TASKS):
+            for task in list(pool.values()):
+                task.cancel()
+
         if HTTP_SESSION and not HTTP_SESSION.closed:
             try:
                 await HTTP_SESSION.close()
@@ -3017,6 +3202,7 @@ def get_lockdown_whitelist(guild_id: int) -> Dict[int, str]:
         return dict(c.fetchall())
 
 
+@serialized
 def toggle_lockdown_whitelist(guild_id: int, target_id: int, target_type: str) -> bool:
     with get_db() as conn:
         c = conn.cursor()
@@ -3058,7 +3244,7 @@ def decode_perm_bool(code: int) -> Optional[bool]:
 
 
 def is_staff_or_bot_role(guild: discord.Guild, role: discord.Role) -> bool:
-    if role.managed:
+    if role.managed or role.id in STAFF_ROLES:
         return True
     if guild.me and role in guild.me.roles:
         return True
@@ -3071,6 +3257,11 @@ def is_staff_or_bot_role(guild: discord.Guild, role: discord.Role) -> bool:
         or perms.kick_members
         or perms.ban_members
     )
+
+
+def snapshot_role(row):
+    with get_db() as db:
+        db.execute("INSERT OR IGNORE INTO lockdown_role_snapshots VALUES(?,?,?,?,?,?,?)",row)
 
 
 def get_all_lockable_channels(guild: discord.Guild) -> List[discord.abc.GuildChannel]:
@@ -3089,6 +3280,7 @@ def get_all_lockable_channels(guild: discord.Guild) -> List[discord.abc.GuildCha
     disconnect_voice="Disconnect non-staff members currently inside voice channels (default: True)",
 )
 @app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
 async def closeall_cmd(
     interaction: discord.Interaction,
     reason: str = "Temporary server lockdown by administration.",
@@ -3104,20 +3296,19 @@ async def closeall_cmd(
             "⏳ A lockdown operation is already running on this server. Please wait.",
             ephemeral=True,
         )
-    if is_lockdown_active(guild.id):
-        return await interaction.response.send_message(
-            "⚠️ Server is **already locked down**! Run `/openall` first before using `/closeall` again.",
+
+
+    LOCKDOWN_IN_PROGRESS.add(guild.id)
+    try:
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        require(not await asyncio.to_thread(is_lockdown_active,guild.id),"Run /openall before locking again.")
+        await interaction.followup.send(
+            "🔒 Scanning all text, voice, forum & stage channels and starting full lockdown...",
             ephemeral=True,
         )
 
-    LOCKDOWN_IN_PROGRESS.add(guild.id)
-    await interaction.response.send_message(
-        "🔒 Scanning all text, voice, forum & stage channels and starting full lockdown...",
-        ephemeral=True,
-    )
 
-    try:
-        whitelist = get_lockdown_whitelist(guild.id)
+        whitelist = await asyncio.to_thread(get_lockdown_whitelist,guild.id)
         everyone = guild.default_role
         all_channels = get_all_lockable_channels(guild)
 
@@ -3177,7 +3368,7 @@ async def closeall_cmd(
         disconnected_users = 0
         failed_count = 0
 
-        notice_embed = discord.Embed(
+        notice_embed = SizedEmbed(
             title="🔒 Channel Temporarily Locked",
             description=f"**Reason:** {reason.strip()}",
             color=0xE74C3C,
@@ -3220,6 +3411,7 @@ async def closeall_cmd(
                     if is_voice_type and ow.connect is True:
                         ow.connect = False
 
+                await asyncio.to_thread(snapshot_role,role_snapshot_rows[-1])
                 try:
                     await ch.set_permissions(
                         role_obj,
@@ -3267,20 +3459,8 @@ async def closeall_cmd(
                 except Exception:
                     pass
 
-        with get_db() as conn:
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO lockdown_role_snapshots (
-                    guild_id, channel_id, role_id,
-                    prev_send_messages, prev_send_in_threads, prev_create_threads, prev_connect
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                role_snapshot_rows,
-            )
-            conn.commit()
 
-        summary = discord.Embed(
+        summary = SizedEmbed(
             title="🔒 Full Server Lockdown Complete",
             color=0xE74C3C,
             timestamp=datetime.now(timezone.utc),
@@ -3304,6 +3484,7 @@ async def closeall_cmd(
 @bot.tree.command(name="openall", description="Restore all text & voice channels locked by /closeall")
 @app_commands.describe(announce="Send an unlock notice into restored channels (default: True)")
 @app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
 async def openall_cmd(interaction: discord.Interaction, announce: bool = True):
     if not interaction.guild:
         return
@@ -3315,52 +3496,58 @@ async def openall_cmd(interaction: discord.Interaction, announce: bool = True):
             ephemeral=True,
         )
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            """
-            SELECT channel_id, role_id, prev_send_messages, prev_send_in_threads, prev_create_threads, prev_connect
-            FROM lockdown_role_snapshots WHERE guild_id = ?
-            """,
-            (guild.id,),
-        )
-        role_rows = c.fetchall()
+    LOCKDOWN_IN_PROGRESS.add(guild.id)
+    try:
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        def read_snapshot():
+            with get_db() as conn:
+                c = conn.cursor()
+                c.execute(
+                    """
+                    SELECT channel_id, role_id, prev_send_messages, prev_send_in_threads, prev_create_threads, prev_connect
+                    FROM lockdown_role_snapshots WHERE guild_id = ?
+                    """,
+                    (guild.id,),
+                )
+                role_rows = c.fetchall()
 
-        c.execute(
-            """
-            SELECT channel_id, prev_send_messages, prev_send_in_threads, prev_create_threads
-            FROM lockdown_snapshots WHERE guild_id = ?
-            """,
-            (guild.id,),
-        )
-        legacy_rows = c.fetchall()
+                c.execute(
+                    """
+                    SELECT channel_id, prev_send_messages, prev_send_in_threads, prev_create_threads
+                    FROM lockdown_snapshots WHERE guild_id = ?
+                    """,
+                    (guild.id,),
+                )
+                legacy_rows = c.fetchall()
+            return role_rows,legacy_rows
+        role_rows,legacy_rows = await asyncio.to_thread(read_snapshot)
+        if not role_rows and not legacy_rows:
+            return await interaction.followup.send(
+                "ℹ️ No active lockdown snapshot found for this server.",
+                ephemeral=True,
+            )
 
-    if not role_rows and not legacy_rows:
-        return await interaction.response.send_message(
-            "ℹ️ No active lockdown snapshot found for this server.",
+        by_channel: Dict[int, List[Tuple[int, int, int, int, int]]] = {}
+        for ch_id, role_id, p_send, p_thr, p_cre, p_conn in role_rows:
+            by_channel.setdefault(ch_id, []).append((role_id, p_send, p_thr, p_cre, p_conn))
+
+        everyone_id = guild.default_role.id
+        for ch_id, p_send, p_thr, p_cre in legacy_rows:
+            if ch_id not in by_channel:
+                by_channel[ch_id] = [(everyone_id, p_send, p_thr, p_cre, -1)]
+
+
+        await interaction.followup.send(
+            f"🔓 Restoring permissions for **{len(by_channel)}** channels from snapshot...",
             ephemeral=True,
         )
 
-    by_channel: Dict[int, List[Tuple[int, int, int, int, int]]] = {}
-    for ch_id, role_id, p_send, p_thr, p_cre, p_conn in role_rows:
-        by_channel.setdefault(ch_id, []).append((role_id, p_send, p_thr, p_cre, p_conn))
 
-    everyone_id = guild.default_role.id
-    for ch_id, p_send, p_thr, p_cre in legacy_rows:
-        if ch_id not in by_channel:
-            by_channel[ch_id] = [(everyone_id, p_send, p_thr, p_cre, -1)]
-
-    LOCKDOWN_IN_PROGRESS.add(guild.id)
-    await interaction.response.send_message(
-        f"🔓 Restoring permissions for **{len(by_channel)}** channels from snapshot...",
-        ephemeral=True,
-    )
-
-    try:
         restored_count = 0
+        failed_channels = set()
         missing_count = 0
 
-        unlock_embed = discord.Embed(
+        unlock_embed = SizedEmbed(
             title="🔓 Channel Unlocked",
             description="Channel permissions have been restored by administration.",
             color=0x2ECC71,
@@ -3394,6 +3581,7 @@ async def openall_cmd(interaction: discord.Interaction, announce: bool = True):
                         await ch.set_permissions(role_obj, overwrite=ow, reason=f"Lockdown lifted by {interaction.user}")
                     ch_restored = True
                 except Exception:
+                    failed_channels.add(ch_id)
                     pass
 
             if ch_restored:
@@ -3416,14 +3604,17 @@ async def openall_cmd(interaction: discord.Interaction, announce: bool = True):
                 except Exception:
                     pass
 
-        with get_db() as conn:
-            conn.execute("DELETE FROM lockdown_role_snapshots WHERE guild_id = ?", (guild.id,))
-            conn.execute("DELETE FROM lockdown_snapshots WHERE guild_id = ?", (guild.id,))
-            conn.commit()
+        def purge_restored():
+            with get_db() as conn:
+                for channel_id in by_channel.keys()-failed_channels:
+                    for table in ("lockdown_role_snapshots","lockdown_snapshots"):
+                        conn.execute(f"DELETE FROM {table} WHERE guild_id=? AND channel_id=?",(guild.id,channel_id))
+        await asyncio.to_thread(purge_restored)
 
-        summary = discord.Embed(
+
+        summary = SizedEmbed(
             title="🔓 Server Lockdown Lifted",
-            description="All locked text, voice, forum & stage channels have been restored to their exact pre-lockdown permissions.",
+            description=f"Retry with /openall for {len(failed_channels)} failed channels.",
             color=0x2ECC71,
             timestamp=datetime.now(timezone.utc),
         )
@@ -3441,6 +3632,7 @@ async def openall_cmd(interaction: discord.Interaction, announce: bool = True):
     category="Entire category to ignore/unignore during /closeall",
 )
 @app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
 async def lockdown_ignore_cmd(
     interaction: discord.Interaction,
     channel: Optional[Union[discord.TextChannel, discord.VoiceChannel, discord.ForumChannel, discord.StageChannel]] = None,
@@ -3452,13 +3644,13 @@ async def lockdown_ignore_cmd(
     actions = []
 
     if channel:
-        added = toggle_lockdown_whitelist(guild.id, channel.id, "channel")
+        added = await asyncio.to_thread(toggle_lockdown_whitelist,guild.id, channel.id, "channel")
         actions.append(f"{'✅ Added' if added else '🗑️ Removed'} channel {channel.mention}")
     if category:
-        added = toggle_lockdown_whitelist(guild.id, category.id, "category")
+        added = await asyncio.to_thread(toggle_lockdown_whitelist,guild.id, category.id, "category")
         actions.append(f"{'✅ Added' if added else '🗑️ Removed'} category **{category.name}**")
 
-    wl = get_lockdown_whitelist(guild.id)
+    wl = await asyncio.to_thread(get_lockdown_whitelist,guild.id)
     items_desc = []
     for tid, ttype in wl.items():
         if ttype == "category":
@@ -3467,7 +3659,7 @@ async def lockdown_ignore_cmd(
         else:
             items_desc.append(f"💬/🔊 <#{tid}>")
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title="📋 Lockdown Whitelist (Ignored by /closeall)",
         description="\n".join(items_desc) if items_desc else "*No channels or categories whitelisted yet.*",
         color=0x5865F2,
@@ -3502,37 +3694,6 @@ def get_user_voice_preset(user_id: int) -> Dict[str, Any]:
     }
 
 
-def save_user_voice_preset(user_id: int, **kwargs):
-    current = get_user_voice_preset(user_id)
-    current.update(kwargs)
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO user_voice_presets (user_id, custom_name, user_limit, default_locked, default_hidden)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                custom_name = excluded.custom_name,
-                user_limit = excluded.user_limit,
-                default_locked = excluded.default_locked,
-                default_hidden = excluded.default_hidden
-            """,
-            (
-                user_id,
-                current["custom_name"],
-                current["user_limit"],
-                1 if current["default_locked"] else 0,
-                1 if current["default_hidden"] else 0,
-            ),
-        )
-        conn.commit()
-
-
-def reset_user_voice_preset(user_id: int):
-    with get_db() as conn:
-        conn.execute("DELETE FROM user_voice_presets WHERE user_id = ?", (user_id,))
-        conn.commit()
-
-
 def load_temp_voices_from_db():
     TEMP_VOICE_CACHE.clear()
     with get_db() as conn:
@@ -3557,61 +3718,6 @@ def load_temp_voices_from_db():
                 "is_hidden": bool(row[8]),
                 "warned_inactive": bool(row[9]),
             }
-
-
-load_temp_voices_from_db()
-
-
-def save_temp_voice(room: Dict[str, Any]):
-    TEMP_VOICE_CACHE[room["channel_id"]] = room
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO temp_voices (
-                channel_id, guild_id, owner_id, control_message_id,
-                created_at, last_active_at, last_renamed_at, is_locked, is_hidden, warned_inactive
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                room["channel_id"],
-                room["guild_id"],
-                room["owner_id"],
-                room.get("control_message_id", 0),
-                room["created_at"],
-                room["last_active_at"],
-                room.get("last_renamed_at", 0),
-                1 if room.get("is_locked") else 0,
-                1 if room.get("is_hidden") else 0,
-                1 if room.get("warned_inactive") else 0,
-            ),
-        )
-        conn.commit()
-
-
-def touch_temp_voice_activity(channel_id: int):
-    room = TEMP_VOICE_CACHE.get(channel_id)
-    if not room:
-        return
-    now_ts = int(time.time())
-    was_warned = room.get("warned_inactive", False)
-    should_persist = was_warned or ((now_ts - room.get("last_active_at", 0)) >= 10)
-    room["last_active_at"] = now_ts
-    room["warned_inactive"] = False
-    if should_persist:
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE temp_voices SET last_active_at = ?, warned_inactive = 0 WHERE channel_id = ?",
-                (now_ts, channel_id),
-            )
-            conn.commit()
-
-
-def remove_temp_voice_record(channel_id: int):
-    TEMP_VOICE_CACHE.pop(channel_id, None)
-    with get_db() as conn:
-        conn.execute("DELETE FROM temp_voices WHERE channel_id = ?", (channel_id,))
-        conn.commit()
 
 
 async def update_voice_channel_status_text(vc: discord.VoiceChannel, status_text: Optional[str]):
@@ -3659,7 +3765,7 @@ def build_lfg_embed(
     if note and note.strip():
         desc_parts.append(f"📝 **Note:** *{note.strip()}*")
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title=f"{mode_emoji} Squad LFG • {game_mode}",
         description="\n".join(desc_parts),
         color=mode_color,
@@ -3691,13 +3797,17 @@ def build_lfg_join_view(guild_id: int, vc_id: int) -> discord.ui.View:
 
 async def refresh_lfg_posts_for_voice(vc: discord.VoiceChannel):
     room = TEMP_VOICE_CACHE.get(vc.id)
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT message_id, channel_id, owner_id, game_mode, modifiers, note FROM lfg_posts WHERE voice_channel_id = ?",
-            (vc.id,),
-        )
-        rows = c.fetchall()
+    def get_posts_db():
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute(
+                "SELECT message_id, channel_id, owner_id, game_mode, modifiers, note FROM lfg_posts WHERE voice_channel_id = ?",
+                (vc.id,),
+            )
+            rows = c.fetchall()
+        return rows
+    rows = await asyncio.to_thread(get_posts_db)
+
 
     if not rows:
         return
@@ -3709,9 +3819,10 @@ async def refresh_lfg_posts_for_voice(vc: discord.VoiceChannel):
     humans_cnt = len([m for m in vc.members if not m.bot])
     slots_txt = f"{humans_cnt}/{vc.user_limit}" if vc.user_limit > 0 else f"{humans_cnt} in squad"
     mod_suffix = f" • {mods}" if mods and mods != "No Modifiers" else ""
-    await update_voice_channel_status_text(vc, f"🎮 {g_mode} [{slots_txt}]{mod_suffix}")
+    if not (room or {}).get("cfg",{}).get("status"):
+        await update_voice_channel_status_text(vc, f"🎮 {g_mode} [{slots_txt}]{mod_suffix}")
 
-    for msg_id, ch_id, row_owner, g_mode, mods, note in rows:
+    for msg_id, ch_id, _row_owner, g_mode, mods, note in rows:
         target_ch = vc.guild.get_channel(ch_id)
         if not isinstance(target_ch, discord.TextChannel):
             continue
@@ -3727,20 +3838,28 @@ async def refresh_lfg_posts_for_voice(vc: discord.VoiceChannel):
             )
             await msg.edit(embed=embed, view=build_lfg_join_view(vc.guild.id, vc.id))
         except discord.NotFound:
-            with get_db() as conn:
-                conn.execute("DELETE FROM lfg_posts WHERE message_id = ?", (msg_id,))
-                conn.commit()
+            def remove_post_db(msg_id=msg_id):
+                with get_db() as conn:
+                    conn.execute("DELETE FROM lfg_posts WHERE message_id = ?", (msg_id,))
+                    conn.commit()
+            await asyncio.to_thread(remove_post_db)
+
+
         except Exception:
             pass
 
 
 async def delete_lfg_posts_for_voice(guild: discord.Guild, vc_id: int):
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("SELECT message_id, channel_id FROM lfg_posts WHERE voice_channel_id = ?", (vc_id,))
-        rows = c.fetchall()
-        c.execute("DELETE FROM lfg_posts WHERE voice_channel_id = ?", (vc_id,))
-        conn.commit()
+    def remove_posts_db():
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute("SELECT message_id, channel_id FROM lfg_posts WHERE voice_channel_id = ?", (vc_id,))
+            rows = c.fetchall()
+            c.execute("DELETE FROM lfg_posts WHERE voice_channel_id = ?", (vc_id,))
+            conn.commit()
+        return rows
+    rows = await asyncio.to_thread(remove_posts_db)
+
 
     for msg_id, ch_id in rows:
         target_ch = guild.get_channel(ch_id)
@@ -3752,18 +3871,7 @@ async def delete_lfg_posts_for_voice(guild: discord.Guild, vc_id: int):
                 pass
 
 
-async def delete_temp_voice_channel(channel: discord.VoiceChannel, reason: str):
-    guild = channel.guild
-    vc_id = channel.id
-    remove_temp_voice_record(vc_id)
-    await delete_lfg_posts_for_voice(guild, vc_id)
-    try:
-        await channel.delete(reason=reason)
-    except Exception:
-        pass
-
-
-class LfgNoteModal(discord.ui.Modal, title="Squad LFG Note"):
+class LfgNoteModal(SafeModal, title="Squad LFG Note"):
     note_input = discord.ui.TextInput(
         label="Requirements or Goal (Optional)",
         style=discord.TextStyle.short,
@@ -3780,7 +3888,7 @@ class LfgNoteModal(discord.ui.Modal, title="Squad LFG Note"):
         await self.builder_view.publish_lfg(interaction, note=self.note_input.value.strip())
 
 
-class LfgBuilderView(discord.ui.View):
+class LfgBuilderView(SafeView):
     def __init__(self, vc: discord.VoiceChannel, room: Dict[str, Any], lfg_channels: List[discord.TextChannel]):
         super().__init__(timeout=180)
         self.vc = vc
@@ -3829,13 +3937,13 @@ class LfgBuilderView(discord.ui.View):
         if len(lfg_channels) >= 2:
             ch_options = [
                 discord.SelectOption(
-                    label=f"#{lfg_channels[0].name}",
+                    label=f"#{lfg_channels[0].name[:99]}",
                     value=str(lfg_channels[0].id),
                     emoji="1️⃣",
                     default=True,
                 ),
                 discord.SelectOption(
-                    label=f"#{lfg_channels[1].name}",
+                    label=f"#{lfg_channels[1].name[:99]}",
                     value=str(lfg_channels[1].id),
                     emoji="2️⃣",
                 ),
@@ -3913,6 +4021,9 @@ class LfgBuilderView(discord.ui.View):
         else:
             target_channels = [ch for ch in self.lfg_channels if str(ch.id) == self.selected_target] or [self.lfg_channels[0]]
 
+        require(TEMP_VOICE_CACHE[self.vc.id]["owner_id"]==interaction.user.id and here(interaction.user,self.vc.id))
+        self.room = TEMP_VOICE_CACHE[self.vc.id]
+        await interaction.response.defer(ephemeral=True,thinking=True)
         await delete_lfg_posts_for_voice(self.vc.guild, self.vc.id)
 
         embed = build_lfg_embed(
@@ -3927,37 +4038,36 @@ class LfgBuilderView(discord.ui.View):
 
         posted_links: List[str] = []
         now_ts = int(time.time())
-        with get_db() as conn:
-            for ch in target_channels:
-                try:
-                    sent = await ch.send(embed=embed, view=view)
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO lfg_posts (
-                            message_id, channel_id, guild_id, voice_channel_id,
-                            owner_id, game_mode, modifiers, note, created_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            sent.id,
-                            ch.id,
-                            self.vc.guild.id,
-                            self.vc.id,
-                            self.room["owner_id"],
-                            self.selected_mode,
-                            mods_text,
-                            note,
-                            now_ts,
-                        ),
+        for ch in target_channels:
+            try:
+                sent = await ch.send(embed=embed, view=view)
+                await asyncio.to_thread(sql,
+                    """
+                    INSERT OR REPLACE INTO lfg_posts (
+                        message_id, channel_id, guild_id, voice_channel_id,
+                        owner_id, game_mode, modifiers, note, created_at
                     )
-                    posted_links.append(f"{ch.mention} ([Jump]({sent.jump_url}))")
-                except Exception:
-                    pass
-            conn.commit()
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sent.id,
+                        ch.id,
+                        self.vc.guild.id,
+                        self.vc.id,
+                        self.room["owner_id"],
+                        self.selected_mode,
+                        mods_text,
+                        note,
+                        now_ts,
+                    ),
+                )
+                posted_links.append(f"{ch.mention} ([Jump]({sent.jump_url}))")
+            except Exception:
+                pass
+
 
         if not posted_links:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "❌ Failed to post LFG card (check bot permissions in the LFG channel).",
                 ephemeral=True,
             )
@@ -3965,7 +4075,8 @@ class LfgBuilderView(discord.ui.View):
         humans_cnt = len([m for m in self.vc.members if not m.bot])
         slots_txt = f"{humans_cnt}/{self.vc.user_limit}" if self.vc.user_limit > 0 else f"{humans_cnt} in squad"
         mod_suffix = f" • {mods_text}" if mods_text != "No Modifiers" else ""
-        await update_voice_channel_status_text(self.vc, f"🎮 {self.selected_mode} [{slots_txt}]{mod_suffix}")
+        if not self.room.get("cfg",{}).get("status"):
+            await update_voice_channel_status_text(self.vc, f"🎮 {self.selected_mode} [{slots_txt}]{mod_suffix}")
 
         msg_text = (
             f"📣 **Squad LFG published** in {', '.join(posted_links)}!\n"
@@ -3999,688 +4110,970 @@ async def get_or_create_watch_together_invite(vc: discord.VoiceChannel, user: di
         if e.code != 30016:
             raise
 
-    deleted_any = False
-    try:
-        guild_invites = await vc.guild.invites()
-        bot_invites = [
-            inv for inv in guild_invites
-            if bot.user and inv.inviter and inv.inviter.id == bot.user.id
-        ]
-        bot_invites.sort(key=lambda inv: inv.created_at or datetime.now(timezone.utc))
-        for old_inv in bot_invites[:15]:
-            try:
-                await old_inv.delete(reason="Pruning stale bot activity invites (30016 limit)")
-                deleted_any = True
-                await asyncio.sleep(0.2)
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    if deleted_any:
-        invite = await vc.create_invite(
-            max_age=3600,
-            unique=False,
-            target_type=discord.InviteTarget.embedded_application,
-            target_application_id=YOUTUBE_ACTIVITY_ID,
-            reason=f"Watch Together launched by {user}",
-        )
-        return invite.url
-
     raise RuntimeError("SERVER_INVITE_CAP_REACHED")
 
 
-def build_voice_control_embed(channel: discord.VoiceChannel, room: Dict[str, Any]) -> discord.Embed:
-    status_badges = []
-    status_badges.append("🔒 **Locked**" if room.get("is_locked") else "🔓 **Open**")
-    status_badges.append("🙈 **Hidden**" if room.get("is_hidden") else "👁️ **Visible**")
-    limit_str = f"`{channel.user_limit}` slots" if channel.user_limit > 0 else "`Unlimited`"
-    status_badges.append(f"👥 {limit_str}")
+import unicodedata
+from functools import partial
+from copy import deepcopy
 
-    owner_member = channel.guild.get_member(room["owner_id"])
-    if owner_member and owner_member.premium_since is not None:
-        status_badges.append(f"🚀 **{channel.bitrate // 1000}kbps HD**")
+STAFF_ROLES = {int(x) for x in os.getenv("VC_STAFF_ROLE_IDS", "").split(",") if x.strip().isdecimal()}
+STAFF_CHANNEL = int(os.getenv("VC_STAFF_CHANNEL_ID") or 0)
+WORDS = ("nigger", "faggot", "хуй", "пизд", "ебан", "бля", "сука") + tuple(
+    x.strip().casefold() for x in os.getenv("VC_BLOCKED_WORDS", "").split(",") if x.strip()
+)
+GRACE = 75
+MEDIA = {
+    "Soundboard": "use_soundboard",
+    "External sounds": "use_external_sounds",
+    "Stream / Video": "stream",
+    "Activities": "use_embedded_activities",
+    "Chat": "send_messages",
+}
+REGIONS = [
+    "Auto",
+    "Rotterdam",
+    "US East",
+    "US Central",
+    "US West",
+    "US South",
+    "Singapore",
+    "Sydney",
+    "Brazil",
+    "Hong Kong",
+    "India",
+    "Japan",
+    "South Africa",
+]
+BASE = dict(
+    name="",
+    status="",
+    limit=0,
+    locked=False,
+    hidden=False,
+    bitrate=64000,
+    slow=0,
+    region=None,
+    **{k: True for k in MEDIA.values()},
+)
+LOCKS = weakref.WeakValueDictionary()
+COOLDOWN, REFRESH = {}, {}
+GATES = asyncio.Semaphore(3)
+RESTORED = set()
 
-    embed = discord.Embed(
-        title="🎛️ Private Voice Room Controls 2.0",
-        description=(
-            f"**Room Owner:** <@{room['owner_id']}>\n"
-            f"**Status:** {' • '.join(status_badges)}\n\n"
-            "• Click **`📣 Find Squad`** to post an LFG card with live slot tracking!\n"
-            "• Right-click / long-press any user in chat ➔ **Apps ➔ `🔊 Invite to Voice`** to invite them directly.\n"
-            "• Your room name, limit & lock settings are **auto-saved** for your next session.\n"
-            "-# 🗑️ Auto-deletes automatically as soon as everyone leaves the room."
+
+def vc_lock(key):
+    return LOCKS.setdefault(key, asyncio.Lock())
+
+
+class RoomError(Exception):
+    pass
+
+
+def require(ok, msg="Only the room owner can do this."):
+    if not ok:
+        raise RoomError(msg)
+
+
+def clean_voice(text, limit=100, optional=False):
+    s = unicodedata.normalize("NFKC", text)
+    require(
+        not any(
+            unicodedata.category(c).startswith("C")
+            or c in "\u2800\u3164\uffa0\u034f"
+            or 0xFE00 <= ord(c) <= 0xFE0F
+            for c in text + s
         ),
-        color=0xE74C3C if room.get("is_locked") else 0x2ECC71,
+        "Invisible characters are not allowed.",
     )
-    embed.set_footer(text=f"Room ID: {channel.id}")
-    return embed
-
-
-async def refresh_voice_control_panel(channel: discord.VoiceChannel, room: Dict[str, Any]):
-    msg_id = room.get("control_message_id", 0)
-    if not msg_id:
-        return
-    try:
-        msg = await channel.fetch_message(msg_id)
-        await msg.edit(embed=build_voice_control_embed(channel, room), view=VoiceControlView())
-    except Exception:
-        pass
-
-
-class VoiceKeepAliveView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(
-        label="Keep Room Alive",
-        style=discord.ButtonStyle.success,
-        emoji="⚡",
-        custom_id="vc_ctrl:keepalive",
+    s = s.strip()
+    flat = re.sub(r"[\s_*~|\x60\\]+", "", s.casefold()).replace("ё", "е")
+    require(
+        (optional or s)
+        and len(s) <= limit
+        and not re.search(r"@(?:here|everyone)|discord(?:app)?(?:\.gg|\.com/invite|\.me|\.io|\.invite)", flat)
+        and not any(w in flat for w in WORDS),
+        "Invalid name or status. Remove links, mentions or blocked words.",
     )
-    async def keep_alive_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.channel, discord.VoiceChannel):
-            return
-        room = TEMP_VOICE_CACHE.get(interaction.channel.id)
-        if not room:
-            return await interaction.response.send_message("❌ Room already closed.", ephemeral=True)
-        touch_temp_voice_activity(interaction.channel.id)
-        await interaction.response.edit_message(
-            content=f"⚡ Activity confirmed by {interaction.user.mention}! Room timer reset.",
-            view=None,
+    return s
+
+
+def cooldown(key, seconds, now=None):
+    now = time.time() if now is None else now
+    until = COOLDOWN.get(key, 0)
+    require(now >= until, f"Try again <t:{math.ceil(until)}:R>.")
+    COOLDOWN[key] = now + seconds
+
+
+def rename_window(r, now):
+    recent = sorted(t for t in r["renames"] if t > now - 600)
+    return math.ceil(recent[-2] + 600) if len(recent) >= 2 else 0
+
+
+def staff(m):
+    return (
+        m.id in (BOT_OWNER_ID, m.guild.owner_id)
+        or m.guild_permissions.administrator
+        or any(role.id != m.guild.id and role.id in STAFF_ROLES for role in m.roles)
+    )
+
+
+def record(r, text):
+    r["log"] = (r["log"] + [[int(time.time()), text[:200]]])[-60:]
+
+
+def kv(c, key, default=None):
+    row = c.execute("SELECT data FROM vc_state WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def put(c, key, value):
+    c.execute("INSERT OR REPLACE INTO vc_state VALUES (?,?)", (key, json.dumps(value, ensure_ascii=False)))
+
+
+def profile(gid, uid):
+    with get_db() as c:
+        p = kv(c, f"profile:{gid}:{uid}")
+    if p is None:
+        old = get_user_voice_preset(uid)
+        cfg = dict(
+            BASE,
+            name=old["custom_name"] or "",
+            limit=max(0, min(99, old["user_limit"])),
+            locked=old["default_locked"],
+            hidden=old["default_hidden"],
         )
+        p = dict(settings=cfg, trusted=[], blocked=[], slots={})
+    return p
 
 
-class VoiceTransferView(discord.ui.View):
-    def __init__(self, vc: discord.VoiceChannel, room: Dict[str, Any]):
-        super().__init__(timeout=60)
-        self.vc = vc
-        self.room = room
-
-    @discord.ui.select(
-        cls=discord.ui.UserSelect,
-        placeholder="👑 Select the new room owner...",
-        min_values=1,
-        max_values=1,
-    )
-    async def select_new_owner(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
-        target = select.values[0]
-        if target.bot or not isinstance(target, discord.Member) or target not in self.vc.members:
-            return await interaction.response.send_message(
-                "❌ The new owner must be a human member currently inside this voice channel.",
-                ephemeral=True,
-            )
-        if target.id == self.room["owner_id"]:
-            return await interaction.response.send_message("👑 You already own this room!", ephemeral=True)
-
-        self.room["owner_id"] = target.id
-        self.room["last_active_at"] = int(time.time())
-        self.room["warned_inactive"] = False
-        save_temp_voice(self.room)
-        await self.vc.set_permissions(target, connect=True, view_channel=True, manage_channels=True)
-        await refresh_voice_control_panel(self.vc, self.room)
-        await interaction.response.edit_message(content=f"👑 Ownership transferred to {target.mention}!", view=None)
-
-
-class VoiceStatusModal(discord.ui.Modal, title="Set Voice Channel Status"):
-    status_input = discord.ui.TextInput(
-        label="Live Status Text (Shown under channel name)",
-        style=discord.TextStyle.short,
-        required=False,
-        max_length=100,
-        placeholder="e.g. Trading Pharaoh | Need +1 Nightmare (leave blank to clear)",
-    )
-
-    def __init__(self, channel: discord.VoiceChannel, room: Dict[str, Any]):
-        super().__init__()
-        self.channel = channel
-        self.room = room
-
-    async def on_submit(self, interaction: discord.Interaction):
-        raw = self.status_input.value.strip()
-        await update_voice_channel_status_text(self.channel, raw if raw else None)
-        touch_temp_voice_activity(self.channel.id)
-        if raw:
-            await interaction.response.send_message(f"💬 Voice channel status updated to: **{raw}**", ephemeral=True)
-        else:
-            await interaction.response.send_message("💬 Voice channel status cleared.", ephemeral=True)
-
-
-class ActiveMembersKickView(discord.ui.View):
-    def __init__(self, vc: discord.VoiceChannel, room: Dict[str, Any]):
-        super().__init__(timeout=60)
-        self.vc = vc
-        self.room = room
-
-        active_others = [
-            m for m in vc.members
-            if not m.bot and m.id != room["owner_id"]
-        ]
-        options = [
-            discord.SelectOption(
-                label=f"{m.display_name[:80]}",
-                value=str(m.id),
-                description=f"@{m.name} • Kick & Block from room",
-            )
-            for m in active_others[:25]
-        ]
-        select = discord.ui.Select(
-            placeholder="🔨 Select active member(s) in this room to kick...",
-            options=options,
-            min_values=1,
-            max_values=min(len(options), 5),
-            row=0,
+def persist(r, p=None):
+    with get_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        put(c, f"room:{r['channel_id']}", r)
+        c.execute(
+            """INSERT OR REPLACE INTO temp_voices(channel_id,guild_id,owner_id,control_message_id,
+            created_at,last_active_at,last_renamed_at,is_locked,is_hidden,warned_inactive)
+            VALUES (:channel_id,:guild_id,:owner_id,:control_message_id,:created_at,:last_active_at,
+            :last_renamed_at,:is_locked,:is_hidden,0)""",
+            r,
         )
-        select.callback = self.on_kick_select
-        self.add_item(select)
-
-    async def on_kick_select(self, interaction: discord.Interaction, select: discord.ui.Select):
-        if interaction.user.id != self.room["owner_id"]:
-            return await interaction.response.send_message("❌ Only the room owner can use this.", ephemeral=True)
-
-        kicked: List[str] = []
-        for uid_str in select.values:
-            member = self.vc.guild.get_member(int(uid_str))
-            if not member or member.bot or member.id == self.room["owner_id"]:
-                continue
-            await self.vc.set_permissions(member, connect=False, reason="Kicked & blocked by room owner")
-            if member in self.vc.members:
-                try:
-                    await member.move_to(None, reason="Kicked by room owner")
-                except Exception:
-                    pass
-            kicked.append(member.mention)
-
-        touch_temp_voice_activity(self.vc.id)
-        if not kicked:
-            return await interaction.response.edit_message(content="⚠️ Selected members already left.", view=None)
-        await interaction.response.edit_message(content=f"🔨 Kicked & blocked from room: {', '.join(kicked)}", view=None)
+        if p is not None:
+            put(c, f"profile:{r['guild_id']}:{r['owner_id']}", p)
 
 
-class VoiceRenameModal(discord.ui.Modal, title="Rename Voice Room"):
-    name_input = discord.ui.TextInput(
-        label="New Room Name (Auto-saved to your preset)",
-        style=discord.TextStyle.short,
-        required=True,
-        min_length=2,
-        max_length=40,
-        placeholder="e.g. Ranked Squad | Need 2",
+async def save_room(r, p=None):
+    r["is_locked"], r["is_hidden"] = r["cfg"]["locked"], r["cfg"]["hidden"]
+    await asyncio.to_thread(persist, r, p)
+    TEMP_VOICE_CACHE[r["channel_id"]] = r
+
+
+def hydrate(r, cfg):
+    r.update(
+        cfg=cfg,
+        co=[],
+        permit=[],
+        bans=[],
+        muted=[],
+        log=[],
+        requests={},
+        absent=0,
+        renames=[r["last_renamed_at"]] if r.get("last_renamed_at") else [],
+        alert=0,
     )
 
-    def __init__(self, channel: discord.VoiceChannel, room: Dict[str, Any]):
-        super().__init__()
-        self.channel = channel
-        self.room = room
-        self.name_input.default = channel.name
 
-    async def on_submit(self, interaction: discord.Interaction):
-        now_ts = int(time.time())
-        new_name = self.name_input.value.strip()
-        save_user_voice_preset(interaction.user.id, custom_name=new_name)
+def load_rooms():
+    load_temp_voices_from_db()
+    with get_db() as c:
+        for cid, r in TEMP_VOICE_CACHE.items():
+            r.update(kv(c, f"room:{cid}", {}))
 
-        last_ren = self.room.get("last_renamed_at", 0)
-        if now_ts - last_ren < 300:
-            ready_ts = last_ren + 300
-            return await interaction.response.send_message(
-                f"💾 Name saved to your personal preset for future rooms! Discord limits live renames — you can rename this active channel again <t:{ready_ts}:R>.",
-                ephemeral=True,
-            )
+
+load_rooms()
+
+
+def forget(cid):
+    with get_db() as c:
+        c.execute("DELETE FROM temp_voices WHERE channel_id=?", (cid,))
+        c.execute("DELETE FROM vc_state WHERE key=?", (f"room:{cid}",))
+
+
+async def retire(g, cid, channel=None):
+    if channel:
         try:
-            await self.channel.edit(name=new_name, reason=f"Renamed by room owner {interaction.user}")
-            self.room["last_renamed_at"] = now_ts
-            self.room["last_active_at"] = now_ts
-            self.room["warned_inactive"] = False
-            save_temp_voice(self.room)
-            await refresh_lfg_posts_for_voice(self.channel)
-            await interaction.response.send_message(
-                f"✅ Room renamed to **{new_name}** and saved to your personal preset!",
-                ephemeral=True,
-            )
-        except Exception as e:
-            await interaction.response.send_message(f"❌ Could not rename room: `{e}`", ephemeral=True)
-
-
-class VoiceLimitModal(discord.ui.Modal, title="Set Room User Limit"):
-    limit_input = discord.ui.TextInput(
-        label="Max Members (0 = Unlimited, 1 - 99)",
-        style=discord.TextStyle.short,
-        required=True,
-        max_length=2,
-        placeholder="e.g. 4",
-    )
-
-    def __init__(self, channel: discord.VoiceChannel, room: Dict[str, Any]):
-        super().__init__()
-        self.channel = channel
-        self.room = room
-        self.limit_input.default = str(channel.user_limit)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        val = self.limit_input.value.strip()
-        if not val.isdigit() or not (0 <= int(val) <= 99):
-            return await interaction.response.send_message("❌ Enter a number from `0` to `99`.", ephemeral=True)
-        limit = int(val)
-        await self.channel.edit(user_limit=limit, reason=f"Limit updated by {interaction.user}")
-        save_user_voice_preset(interaction.user.id, user_limit=limit)
-        self.room["last_active_at"] = int(time.time())
-        self.room["warned_inactive"] = False
-        save_temp_voice(self.room)
-        await refresh_voice_control_panel(self.channel, self.room)
-        await refresh_lfg_posts_for_voice(self.channel)
-        msg = "👥 User limit removed (`Unlimited`) & saved." if limit == 0 else f"👥 User limit set to **{limit}** & saved."
-        await interaction.response.send_message(msg, ephemeral=True)
-
-
-class VoiceControlView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    def _get_room_and_verify_owner(
-        self, interaction: discord.Interaction
-    ) -> Tuple[Optional[discord.VoiceChannel], Optional[Dict[str, Any]], Optional[str]]:
-        if not interaction.guild or not isinstance(interaction.channel, discord.VoiceChannel):
-            return None, None, "❌ This control panel only works inside a temporary voice channel."
-        room = TEMP_VOICE_CACHE.get(interaction.channel.id)
-        if not room:
-            return None, None, "❌ Room data not found."
-        if interaction.user.id != room["owner_id"]:
-            return None, None, f"❌ Only the room owner (<@{room['owner_id']}>) can change room settings."
-        return interaction.channel, room, None
-
-    @discord.ui.button(label="Lock / Unlock", style=discord.ButtonStyle.secondary, emoji="🔒", custom_id="vc_ctrl:lock", row=0)
-    async def lock_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-
-        new_locked = not room.get("is_locked", False)
-        everyone = vc.guild.default_role
-        ow = vc.overwrites_for(everyone)
-        ow.connect = False if new_locked else None
-        await vc.set_permissions(everyone, overwrite=ow, reason="Room lock toggled")
-
-        owner_member = vc.guild.get_member(room["owner_id"])
-        if owner_member:
-            await vc.set_permissions(owner_member, connect=True, view_channel=True, manage_channels=True)
-
-        save_user_voice_preset(interaction.user.id, default_locked=new_locked)
-        room["is_locked"] = new_locked
-        room["last_active_at"] = int(time.time())
-        room["warned_inactive"] = False
-        save_temp_voice(room)
-        await refresh_voice_control_panel(vc, room)
-        await refresh_lfg_posts_for_voice(vc)
-        await interaction.response.send_message(
-            "🔒 Room **locked** (saved to preset)!" if new_locked else "🔓 Room **unlocked** (saved to preset)!",
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Hide / Show", style=discord.ButtonStyle.secondary, emoji="👁️", custom_id="vc_ctrl:hide", row=0)
-    async def hide_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-
-        new_hidden = not room.get("is_hidden", False)
-        everyone = vc.guild.default_role
-        ow = vc.overwrites_for(everyone)
-        ow.view_channel = False if new_hidden else None
-        await vc.set_permissions(everyone, overwrite=ow, reason="Room visibility toggled")
-
-        owner_member = vc.guild.get_member(room["owner_id"])
-        if owner_member:
-            await vc.set_permissions(owner_member, connect=True, view_channel=True, manage_channels=True)
-
-        save_user_voice_preset(interaction.user.id, default_hidden=new_hidden)
-        room["is_hidden"] = new_hidden
-        room["last_active_at"] = int(time.time())
-        room["warned_inactive"] = False
-        save_temp_voice(room)
-        await refresh_voice_control_panel(vc, room)
-        await interaction.response.send_message(
-            "🙈 Room is now **hidden** (saved to preset)." if new_hidden else "👁️ Room is now **visible** (saved to preset).",
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Rename", style=discord.ButtonStyle.secondary, emoji="✏️", custom_id="vc_ctrl:rename", row=0)
-    async def rename_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-        await interaction.response.send_modal(VoiceRenameModal(vc, room))
-
-    @discord.ui.button(label="Limit", style=discord.ButtonStyle.secondary, emoji="👥", custom_id="vc_ctrl:limit", row=0)
-    async def limit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-        await interaction.response.send_modal(VoiceLimitModal(vc, room))
-
-    @discord.ui.button(label="Claim", style=discord.ButtonStyle.primary, emoji="👑", custom_id="vc_ctrl:claim", row=0)
-    async def claim_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.guild or not isinstance(interaction.channel, discord.VoiceChannel):
-            return
-        vc = interaction.channel
-        room = TEMP_VOICE_CACHE.get(vc.id)
-        if not room:
-            return await interaction.response.send_message("❌ Room data not found.", ephemeral=True)
-
-        if interaction.user.id == room["owner_id"]:
-            return await interaction.response.send_message("👑 You already own this room!", ephemeral=True)
-
-        if not isinstance(interaction.user, discord.Member) or interaction.user not in vc.members:
-            return await interaction.response.send_message(
-                "❌ You must be connected to this voice channel to claim it.",
-                ephemeral=True,
-            )
-
-        current_owner = vc.guild.get_member(room["owner_id"])
-        if current_owner and current_owner in vc.members:
-            return await interaction.response.send_message(
-                f"❌ Current owner {current_owner.mention} is still in the voice channel!",
-                ephemeral=True,
-            )
-
-        room["owner_id"] = interaction.user.id
-        room["last_active_at"] = int(time.time())
-        room["warned_inactive"] = False
-        save_temp_voice(room)
-        await vc.set_permissions(interaction.user, connect=True, view_channel=True, manage_channels=True)
-        await refresh_voice_control_panel(vc, room)
-        await refresh_lfg_posts_for_voice(vc)
-        await interaction.response.send_message(f"👑 {interaction.user.mention} claimed ownership of this voice room!")
-
-    @discord.ui.select(
-        placeholder="⚡ Quick Mode: Duo / Trio / Squad / Raid / Open...",
-        options=[
-            discord.SelectOption(label="👤 Duo (2 Slots)", value="2", description="Set user limit to 2"),
-            discord.SelectOption(label="🛡️ Trio (3 Slots)", value="3", description="Set user limit to 3"),
-            discord.SelectOption(label="⚔️ Squad (4 Slots)", value="4", description="Set user limit to 4"),
-            discord.SelectOption(label="🔥 Raid Party (6 Slots)", value="6", description="Set user limit to 6"),
-            discord.SelectOption(label="🌐 Open Lobby (Unlimited)", value="0", description="Remove user limit"),
-        ],
-        custom_id="vc_ctrl:quickmode",
-        row=1,
-    )
-    async def quick_mode_select(self, interaction: discord.Interaction, select: discord.ui.Select):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-
-        limit = int(select.values[0])
-        await vc.edit(user_limit=limit, reason=f"Quick mode selected by {interaction.user}")
-        save_user_voice_preset(interaction.user.id, user_limit=limit)
-        room["last_active_at"] = int(time.time())
-        room["warned_inactive"] = False
-        save_temp_voice(room)
-        await refresh_voice_control_panel(vc, room)
-        await refresh_lfg_posts_for_voice(vc)
-        label = "Unlimited" if limit == 0 else f"{limit} slots"
-        await interaction.response.send_message(f"⚡ Quick Mode applied: **{label}** (saved to preset)!", ephemeral=True)
-
-    @discord.ui.select(
-        cls=discord.ui.UserSelect,
-        placeholder="✅ Allow / Trust Users (can join even if locked)...",
-        min_values=1,
-        max_values=5,
-        custom_id="vc_ctrl:allow",
-        row=2,
-    )
-    async def allow_users_select(self, interaction: discord.Interaction, select: discord.ui.UserSelect):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-
-        allowed_mentions = []
-        for target in select.values:
-            if target.bot:
-                continue
-            await vc.set_permissions(target, connect=True, view_channel=True, reason="Trusted by room owner")
-            allowed_mentions.append(target.mention)
-
-        room["last_active_at"] = int(time.time())
-        room["warned_inactive"] = False
-        save_temp_voice(room)
-        if not allowed_mentions:
-            return await interaction.response.send_message("⚠️ Please select human members.", ephemeral=True)
-        await interaction.response.send_message(f"✅ Granted access to: {', '.join(allowed_mentions)}", ephemeral=True)
-
-    @discord.ui.button(label="Find Squad", style=discord.ButtonStyle.primary, emoji="📣", custom_id="vc_ctrl:lfg", row=3)
-    async def find_squad_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-
-        s = get_guild_settings(vc.guild.id)
-        lfg_channels: List[discord.TextChannel] = []
-        for cid_key in ("lfg_channel_1_id", "lfg_channel_2_id"):
-            cid = s.get(cid_key)
-            if cid:
-                ch_obj = vc.guild.get_channel(cid)
-                if isinstance(ch_obj, discord.TextChannel) and ch_obj not in lfg_channels:
-                    lfg_channels.append(ch_obj)
-
-        if not lfg_channels:
-            return await interaction.response.send_message(
-                "❌ LFG channels are not configured yet. Ask an admin to set LFG Channel 1 / 2 in `/panel` ➔ `🔊 Voice + LFG`.",
-                ephemeral=True,
-            )
-
-        await interaction.response.send_message(
-            "📣 **Squad LFG Builder**\nSelect your **Game Mode** and **Modifiers** below, then click **Post Squad LFG**:",
-            view=LfgBuilderView(vc, room, lfg_channels),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Status", style=discord.ButtonStyle.secondary, emoji="💬", custom_id="vc_ctrl:status", row=3)
-    async def status_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-        await interaction.response.send_modal(VoiceStatusModal(vc, room))
-
-    @discord.ui.button(label="Quick Kick", style=discord.ButtonStyle.secondary, emoji="🔨", custom_id="vc_ctrl:quickkick", row=3)
-    async def quick_kick_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-
-        active_others = [m for m in vc.members if not m.bot and m.id != room["owner_id"]]
-        if not active_others:
-            return await interaction.response.send_message("👥 Nobody else is currently in your voice channel.", ephemeral=True)
-
-        await interaction.response.send_message(
-            "🔨 Select members currently inside your room to kick & block:",
-            view=ActiveMembersKickView(vc, room),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Mute All", style=discord.ButtonStyle.secondary, emoji="🔇", custom_id="vc_ctrl:muteall", row=3)
-    async def mute_all_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-
-        others = [m for m in vc.members if not m.bot and m.id != room["owner_id"]]
-        if not others:
-            return await interaction.response.send_message("👥 Nobody else is currently in your voice channel.", ephemeral=True)
-
-        any_unmuted = any(not (m.voice and m.voice.mute) for m in others)
-        target_mute = any_unmuted
-        changed = 0
-        for m in others:
-            try:
-                await m.edit(mute=target_mute, reason=f"Room Mute All toggled by {interaction.user}")
-                changed += 1
-            except Exception:
-                pass
-
-        touch_temp_voice_activity(vc.id)
-        if changed == 0:
-            return await interaction.response.send_message(
-                "⚠️ Could not mute members (bot needs `Mute Members` permission in this category).",
-                ephemeral=True,
-            )
-        state_word = "muted" if target_mute else "unmuted"
-        await interaction.response.send_message(f"🔇 **{changed}** member(s) in your room {state_word}.", ephemeral=True)
-
-    @discord.ui.button(label="Watch / Music", style=discord.ButtonStyle.success, emoji="🎬", custom_id="vc_ctrl:activity", row=4)
-    async def watch_together_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not isinstance(interaction.channel, discord.VoiceChannel):
-            return
-        vc = interaction.channel
-        touch_temp_voice_activity(vc.id)
-        await interaction.response.defer(ephemeral=True)
-        try:
-            invite_url = await get_or_create_watch_together_invite(vc, interaction.user)
-            await interaction.followup.send(
-                f"🎬 **YouTube / Music Watch Together** is ready for this room!\n"
-                f"Click here to launch the shared player: {invite_url}",
-                ephemeral=True,
-            )
-        except RuntimeError as e:
-            if str(e) == "SERVER_INVITE_CAP_REACHED":
-                await interaction.followup.send(
-                    "⚠️ This server has reached Discord's **1,000 active invites** limit.\n"
-                    "You can still start **Watch Together (YouTube)** right now by clicking the **🚀 Rocket (Activities)** icon at the bottom of your voice channel controls!",
-                    ephemeral=True,
-                )
-            else:
-                await interaction.followup.send(f"❌ Could not launch Watch Together: `{e}`", ephemeral=True)
-        except Exception as e:
-            await interaction.followup.send(
-                f"❌ Could not launch Watch Together (`Create Invite` or `Use Activities` permission needed): `{e}`",
-                ephemeral=True,
-            )
-
-    @discord.ui.button(label="Transfer", style=discord.ButtonStyle.secondary, emoji="👑", custom_id="vc_ctrl:transfer", row=4)
-    async def transfer_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-        await interaction.response.send_message(
-            "👑 Choose a member inside your room to transfer ownership:",
-            view=VoiceTransferView(vc, room),
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Reset Preset", style=discord.ButtonStyle.secondary, emoji="🔄", custom_id="vc_ctrl:resetpreset", row=4)
-    async def reset_preset_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        reset_user_voice_preset(interaction.user.id)
-        await interaction.response.send_message(
-            "🔄 Your personal room preset has been reset to default!",
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Delete Room", style=discord.ButtonStyle.danger, emoji="🗑️", custom_id="vc_ctrl:delete", row=4)
-    async def delete_room_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        vc, room, err = self._get_room_and_verify_owner(interaction)
-        if err or not vc or not room:
-            return await interaction.response.send_message(err, ephemeral=True)
-        await interaction.response.send_message("🗑️ Closing voice room & removing LFG posts...", ephemeral=True)
-        await delete_temp_voice_channel(vc, reason=f"Closed by owner {interaction.user}")
-
-
-async def handle_join_to_create(member: discord.Member, trigger_channel: discord.VoiceChannel):
-    guild = member.guild
-    now = time.time()
-
-    for ch_id, room in list(TEMP_VOICE_CACHE.items()):
-        if room["guild_id"] == guild.id and room["owner_id"] == member.id:
-            existing_vc = guild.get_channel(ch_id)
-            if isinstance(existing_vc, discord.VoiceChannel):
-                try:
-                    await member.move_to(existing_vc, reason="Moved to existing temporary voice room")
-                    touch_temp_voice_activity(existing_vc.id)
-                except Exception:
-                    pass
-                return
-            else:
-                remove_temp_voice_record(ch_id)
-
-    last_created = VOICE_CREATE_COOLDOWNS.get(member.id, 0.0)
-    if now - last_created < 15.0:
-        return
-    VOICE_CREATE_COOLDOWNS[member.id] = now
-
-    preset = get_user_voice_preset(member.id)
-    default_locked = preset["default_locked"]
-    default_hidden = preset["default_hidden"]
-    user_limit = preset["user_limit"]
-    room_name = (preset["custom_name"] or f"🔊 {member.display_name}'s Room")[:95]
-
-    everyone_ow = discord.PermissionOverwrite()
-    if default_locked:
-        everyone_ow.connect = False
-    if default_hidden:
-        everyone_ow.view_channel = False
-
-    overwrites = {
-        guild.default_role: everyone_ow,
-        guild.me: discord.PermissionOverwrite(
-            view_channel=True,
-            connect=True,
-            manage_channels=True,
-            move_members=True,
-            mute_members=True,
-            send_messages=True,
-        ),
-        member: discord.PermissionOverwrite(
-            view_channel=True,
-            connect=True,
-            manage_channels=True,
-        ),
-    }
-
-    bitrate = min(guild.bitrate_limit, 256000) if member.premium_since is not None else 64000
-
-    try:
-        new_vc = await guild.create_voice_channel(
-            name=room_name,
-            category=trigger_channel.category,
-            user_limit=user_limit,
-            bitrate=bitrate,
-            overwrites=overwrites,
-            reason=f"Join-to-Create room for {member}",
-        )
-    except Exception as e:
-        print(f"[TempVoice] Failed to create voice channel: {e}")
-        return
-
-    try:
-        await member.move_to(new_vc, reason="Moved to newly created voice room")
-    except Exception:
-        try:
-            await new_vc.delete(reason="User disconnected before move")
-        except Exception:
+            await channel.delete(reason="Temporary voice closed")
+        except discord.NotFound:
             pass
+    await asyncio.to_thread(forget, cid)
+    TEMP_VOICE_CACHE.pop(cid, None)
+    RESTORED.discard(cid)
+    await delete_lfg_posts_for_voice(g, cid)
+
+
+def policy(gid, uid, value=None, now=None):
+    key = f"policy:{gid}:{uid}"
+    now = time.time() if now is None else now
+    with get_db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        if value is not None:
+            put(c, key, value)
+        data = kv(c, key)
+        if data and (not data["until"] or data["until"] > now):
+            return data
+        if data is not None:
+            c.execute("DELETE FROM vc_state WHERE key=?", (key,))
+
+
+def access(g, r, p):
+    cfg = r["cfg"]
+    everyone = discord.PermissionOverwrite(connect=not cfg["locked"], view_channel=not cfg["hidden"])
+    for flag in MEDIA.values():
+        setattr(everyone, flag, None if cfg[flag] else False)
+    out = {g.default_role: everyone}
+    allow = discord.PermissionOverwrite(view_channel=True, connect=True)
+    for rid in STAFF_ROLES:
+        role = g.get_role(rid)
+        if role and role != g.default_role:
+            out[role] = allow
+    denied = set(p["blocked"] + r["bans"])
+    allowed = set(p["trusted"] + r["co"] + r["permit"])
+    for uid in denied | allowed | set(r["muted"]) | {r["owner_id"], BOT_OWNER_ID, g.owner_id}:
+        if not uid:
+            continue
+        m = g.get_member(uid)
+        ow = discord.PermissionOverwrite()
+        if uid in (r["owner_id"], BOT_OWNER_ID, g.owner_id) or (m and staff(m)):
+            ow.view_channel = ow.connect = True
+        else:
+            if uid in denied:
+                ow.connect = ow.view_channel = False
+            elif uid in allowed:
+                ow.connect = ow.view_channel = True
+            if uid in r["muted"]:
+                ow.speak = False
+        out[m or discord.Object(id=uid, type=discord.Member)] = ow
+    out[g.me] = discord.PermissionOverwrite(
+        view_channel=True, connect=True, send_messages=True, read_message_history=True, embed_links=True
+    )
+    require(len(out) <= 100, "Room permission limit reached. Remove some entries.")
+    return out
+
+
+def here(member, cid):
+    return bool(member.voice and member.voice.channel and member.voice.channel.id == cid)
+
+
+def next_owner(r, ids, now):
+    if r["owner_id"] in ids:
+        r["absent"] = 0
+    elif not r["absent"]:
+        r["absent"] = now
+    if not r["absent"] or now < r["absent"] + GRACE:
+        return None
+    return next((uid for uid in r["co"] if uid in ids), 0)
+
+
+def panel(r):
+    cfg = r["cfg"]
+    mode = "Hidden" if cfg["hidden"] else "Locked" if cfg["locked"] else "Open"
+    info = f"Owner <@{r['owner_id']}> • {mode} • Limit {cfg['limit'] or '∞'}\n"
+    info += "Co-owners " + (", ".join(f"<@{u}>" for u in r["co"]) or "—")
+    if r["absent"]:
+        info += f"\nClaim available <t:{r['absent'] + GRACE}:R> if the owner stays away."
+    e = SizedEmbed(title=cfg["name"], description=info, color=0x488BDD)
+    e.add_field(
+        name="Voice", value=f"{cfg['bitrate'] // 1000} kbps • {cfg['region'] or 'Auto'} • Slowmode {cfg['slow']}s"
+    )
+    e.add_field(name="Disabled", value=", ".join(k for k, v in MEDIA.items() if not cfg[v]) or "—")
+    if cfg["status"]:
+        e.add_field(name="Status", value=cfg["status"], inline=False)
+    e.set_footer(text="Use /vc for private controls • Settings saved automatically")
+    return e
+
+
+async def refresh(vc, r):
+    kwargs = dict(embed=panel(r), view=VoiceControlView(vc.id, r))
+    if r["control_message_id"]:
+        try:
+            await vc.get_partial_message(r["control_message_id"]).edit(**kwargs)
+            kwargs["view"].stop()  # global persistent view routes by interaction.channel_id
+            return
+        except discord.NotFound:
+            pass
+    msg = await vc.send(**kwargs)
+    kwargs["view"].stop()
+    r["control_message_id"] = msg.id
+    await save_room(r)
+
+
+def queue_refresh(cid):
+    if cid in REFRESH:
         return
 
-    now_ts = int(time.time())
-    room_data = {
-        "channel_id": new_vc.id,
-        "guild_id": guild.id,
-        "owner_id": member.id,
-        "control_message_id": 0,
-        "created_at": now_ts,
-        "last_active_at": now_ts,
-        "last_renamed_at": 0,
-        "is_locked": default_locked,
-        "is_hidden": default_hidden,
-        "warned_inactive": False,
-    }
-    save_temp_voice(room_data)
+    async def later():
+        try:
+            await asyncio.sleep(2)
+            async with vc_lock(cid):
+                vc = bot.get_channel(cid)
+                r = TEMP_VOICE_CACHE.get(cid)
+                if vc and r and "cfg" in r:
+                    await refresh(vc, r)
+                    await refresh_lfg_posts_for_voice(vc)
+        except Exception as exc:
+            RESTORED.discard(cid)
+            report("voice refresh", exc)
+        finally:
+            REFRESH.pop(cid, None)
 
+    REFRESH[cid] = asyncio.create_task(later())
+
+
+async def handle_join_to_create(member, trigger):
+    g, uid = member.guild, member.id
     try:
-        ctrl_msg = await new_vc.send(
-            content=f"👋 Welcome {member.mention}!",
-            embed=build_voice_control_embed(new_vc, room_data),
-            view=VoiceControlView(),
+        cooldown(("hop", g.id, uid), 6)
+        async with vc_lock(("user", g.id, uid)):
+            require(here(member, trigger.id))
+            for cid, r in list(TEMP_VOICE_CACHE.items()):
+                if r["guild_id"] == g.id and r["owner_id"] == uid and g.get_channel(cid):
+                    require(here(member, trigger.id))
+                    await member.move_to(g.get_channel(cid))
+                    return
+            cooldown(("create", g.id, uid), 30)
+            require(not GATES.locked())
+            async with GATES:
+                require(not await asyncio.to_thread(policy, g.id, 0))
+                require(not await asyncio.to_thread(policy, g.id, uid))
+                require(g.id not in LOCKDOWN_IN_PROGRESS and not await asyncio.to_thread(is_lockdown_active, g.id))
+                p = await asyncio.to_thread(profile, g.id, uid)
+                cfg = p["settings"].copy()
+                try:
+                    cfg["name"] = clean_voice(cfg["name"] or f"🔊 {member.display_name}'s Room")
+                except RoomError:
+                    cfg["name"] = "Voice Room"
+                try:
+                    cfg["status"] = clean_voice(cfg["status"], 500, True)
+                except RoomError:
+                    cfg["status"] = ""
+                cfg["bitrate"] = min(cfg["bitrate"], int(g.bitrate_limit))
+                now = int(time.time())
+                r = dict(
+                    owner_id=uid,
+                    guild_id=g.id,
+                    control_message_id=0,
+                    created_at=now,
+                    last_active_at=now,
+                    last_renamed_at=0,
+                )
+                hydrate(r, cfg)
+                require(here(member, trigger.id))
+                async with vc_lock(("guild-create", g.id)):
+                    await asyncio.sleep(max(0, COOLDOWN.get(("guild-create", g.id), 0) - time.time()))
+                    COOLDOWN[("guild-create", g.id)] = time.time() + 0.6
+                require(here(member, trigger.id))
+                require(not await asyncio.to_thread(policy, g.id, 0))
+                require(not await asyncio.to_thread(policy, g.id, uid))
+                vc = await g.create_voice_channel(
+                    name=cfg["name"],
+                    category=trigger.category,
+                    user_limit=cfg["limit"],
+                    bitrate=cfg["bitrate"],
+                    rtc_region=cfg["region"],
+                    overwrites=access(g, r, p),
+                    reason=f"JTC {uid}",
+                )
+                async with vc_lock(vc.id):
+                    r["channel_id"] = vc.id
+                    record(r, f"Created by <@{uid}>")
+                    try:
+                        await save_room(r)
+                        require(here(member, trigger.id))
+                        await member.move_to(vc)
+                    except Exception:
+                        await retire(g, vc.id, vc)
+                        raise
+                    if cfg["slow"]:
+                        await vc.edit(slowmode_delay=cfg["slow"])
+                    if cfg["status"]:
+                        await update_voice_channel_status_text(vc, cfg["status"])
+                    await refresh(vc, r)
+                    RESTORED.add(vc.id)
+    except RoomError:
+        return
+
+
+async def transfer(vc, r, uid):
+    require(uid in vc.voice_states and uid != r["owner_id"], "Choose another current participant.")
+    async with vc_lock(("user", vc.guild.id, uid)):
+        require(
+            not any(x["owner_id"] == uid and x["guild_id"] == vc.guild.id for x in TEMP_VOICE_CACHE.values()),
+            "Already owns another room.",
         )
-        room_data["control_message_id"] = ctrl_msg.id
-        save_temp_voice(room_data)
-    except Exception:
-        pass
+        p = await asyncio.to_thread(profile, vc.guild.id, uid)
+        r.update(owner_id=uid, co=[], permit=[], bans=[], muted=[], requests={}, absent=0)
+        record(r, f"Owner → <@{uid}>")
+        require(uid in vc.voice_states, "Member left.")
+        await vc.edit(overwrites=access(vc.guild, r, p))
+        await save_room(r)
+        for m in vc.members:
+            if m.id in p["blocked"] and not staff(m):
+                await m.move_to(None)
+
+
+async def reconcile(g, cid, event=None):
+    async with vc_lock(cid):
+        if g.unavailable or cid not in TEMP_VOICE_CACHE:
+            return
+        vc = g.get_channel(cid)
+        if vc is None:
+            try:
+                vc = await g.fetch_channel(cid)
+            except discord.NotFound:
+                await retire(g, cid)
+                return
+        if not isinstance(vc, discord.VoiceChannel):
+            return
+        r = deepcopy(TEMP_VOICE_CACHE[cid])
+        now = int(time.time())
+        restore = cid not in RESTORED
+        if "cfg" not in r:
+            hydrate(
+                r,
+                dict(
+                    BASE,
+                    name=vc.name,
+                    limit=vc.user_limit,
+                    bitrate=vc.bitrate,
+                    locked=r["is_locked"],
+                    hidden=r["is_hidden"],
+                    region=vc.rtc_region,
+                ),
+            )
+            for obj, ow in vc.overwrites.items():
+                if not isinstance(obj, discord.Role) and obj.id not in (g.me.id, r["owner_id"]):
+                    if ow.connect is False:
+                        r["bans"].append(obj.id)
+                    elif ow.connect:
+                        r["permit"].append(obj.id)
+        ids = {uid for uid in vc.voice_states if not getattr(g.get_member(uid), "bot", False)}
+        old = r["absent"]
+        busy = {
+            x["owner_id"] for x in TEMP_VOICE_CACHE.values() if x["guild_id"] == g.id and x["channel_id"] != cid
+        }
+        successor = next_owner(r, ids - busy, now)
+        if not ids and (
+            successor is not None or (restore and not event and not old and now - r["created_at"] > GRACE)
+        ):
+            await retire(g, cid, vc)
+            return
+        if event:
+            record(r, event)
+            r["last_active_at"] = now
+        if successor:
+            if g.id in LOCKDOWN_IN_PROGRESS or await asyncio.to_thread(is_lockdown_active, g.id):
+                await save_room(r)
+                return
+            target = g.get_member(successor)
+            if target and not target.bot:
+                await transfer(vc, r, successor)
+        if restore:
+            p = await asyncio.to_thread(profile, g.id, r["owner_id"])
+            if g.id not in LOCKDOWN_IN_PROGRESS and not await asyncio.to_thread(is_lockdown_active, g.id):
+                await vc.edit(overwrites=access(g, r, p))
+                if r["cfg"]["status"]:
+                    await update_voice_channel_status_text(vc, r["cfg"]["status"])
+            await save_room(r)
+            await refresh(vc, r)
+            RESTORED.add(cid)
+        elif (
+            event
+            or old != r["absent"]
+            or successor
+            or (r["absent"] and now >= r["absent"] + GRACE and not r.get("claim_ready"))
+        ):
+            r["claim_ready"] = successor == 0
+            await save_room(r)
+            queue_refresh(cid)
+
+
+@tasks.loop(seconds=5)
+async def voice_sweep():
+    if not bot.is_ready():
+        return
+    for key, expiry in list(COOLDOWN.items()):
+        if expiry <= time.time():
+            COOLDOWN.pop(key, None)
+    for cid, room in list(TEMP_VOICE_CACHE.items()):
+        g = bot.get_guild(room["guild_id"])
+        if not g or g.unavailable or ("recover", cid) in COOLDOWN:
+            continue
+        owner = g.get_member(room["owner_id"])
+        if (
+            cid not in RESTORED
+            or room.get("absent")
+            or not g.get_channel(cid)
+            or not owner
+            or not here(owner, cid)
+        ):
+            try:
+                await reconcile(g, cid)
+            except Exception as exc:
+                COOLDOWN[("recover", cid)] = time.time() + 60
+                report("room recovery", exc)
+
+
+@voice_sweep.before_loop
+async def before_voice():
+    await bot.wait_until_ready()
+
+
+PEOPLE = ["Permit", "Ban", "Kick", "Mute", "Unmute", "Co-owner ±", "Transfer", "Trusted ±", "Block ±"]
+FIELDS = {"Rename": 100, "Set status": 500, "Limit": 2, "Slowmode": 5, "Bitrate": 3}
+ACTIONS = list(MEDIA) + [
+    "Clear bans",
+    "Mute all ±",
+    "Find Squad",
+    "Watch Together",
+    "Reset profile",
+    "Delete room",
+]
+SLOTS = [f"{a} {i}" for a in ("Save", "Apply") for i in range(1, 4)]
+HELPER = {"Permit", "Kick", "Mute", "Unmute", "Set status", "Accept", "Decline", "Blacklist"}
+PUBLIC = {"Claim", "Call mod", "Watch Together", "Knock"}
+
+
+def room_for(i, cid):
+    g = i.guild
+    vc = g and g.get_channel(cid)
+    r = TEMP_VOICE_CACHE.get(cid)
+    require(vc and r and "cfg" in r and r["guild_id"] == g.id, "Room unavailable.")
+    return vc, deepcopy(r)
+
+
+def authorize(i, vc, r, a):
+    uid = i.user.id
+    if a != "Knock":
+        require(here(i.user, vc.id), "Join this room first.")
+    require(a in PUBLIC or uid == r["owner_id"] or (uid in r["co"] and a in HELPER))
+
+
+class RoomModal(SafeModal):
+    def __init__(self, cid, a, cfg, g):
+        super().__init__(title=a, timeout=150)
+        self.cid, self.action = cid, a
+        hint = {
+            "Limit": "0–99 (0 = unlimited)",
+            "Slowmode": "Seconds (0–21600)",
+            "Bitrate": f"kbps (8–{int(g.bitrate_limit) // 1000})",
+            "Set status": "Leave blank to clear",
+        }
+        self.field = discord.ui.TextInput(
+            label=hint.get(a, a),
+            max_length=FIELDS[a],
+            required=a != "Set status",
+            default={"Rename": cfg["name"], "Set status": cfg["status"]}.get(a),
+            style=discord.TextStyle.paragraph if a == "Set status" else discord.TextStyle.short,
+        )
+        self.add_item(self.field)
+
+    async def on_submit(self, i):
+        await run_action(i, self.cid, self.action, self.field.value)
+
+
+class VoiceControlView(SafeView):
+    def __init__(self, cid=None, r=None, private=False):
+        super().__init__(timeout=180 if private else None)
+        self.cid = cid
+        for row, labels in enumerate(
+            [
+                ["Rename", "Set status", "Lock / Unlock", "Hide / Show", "Claim"],
+                ["Limit", "−1", "+1", "Unlimited", "Call mod"],
+            ]
+        ):
+            for idx, a in enumerate(labels):
+                b = discord.ui.Button(
+                    label=a,
+                    row=row,
+                    custom_id=f"jtc2:{row}:{idx}",
+                    style=discord.ButtonStyle.primary if idx == 0 else discord.ButtonStyle.secondary,
+                )
+                if a == "Claim" and r:
+                    b.disabled = not r["absent"] or time.time() < r["absent"] + GRACE
+                b.callback = partial(self.click, a)
+                self.add_item(b)
+        for row, (title, opts) in enumerate(
+            [
+                ("People & access", PEOPLE),
+                ("Media, quality & tools", ["Slowmode", "Bitrate", "RTC region"] + ACTIONS),
+                ("Personal presets", SLOTS),
+            ],
+            2,
+        ):
+            menu = discord.ui.Select(
+                placeholder=title,
+                options=[discord.SelectOption(label=x) for x in opts],
+                custom_id=f"jtc2:menu:{row}",
+                row=row,
+            )
+            menu.callback = partial(self.pick, menu)
+            self.add_item(menu)
+
+    async def pick(self, menu, i):
+        await self.click(i.data["values"][0], i)
+
+    async def click(self, a, i):
+        cid = self.cid or i.channel_id
+        vc, r = room_for(i, cid)
+        authorize(i, vc, r, a)
+        if a in FIELDS:
+            until = rename_window(r, time.time())
+            require(a != "Rename" or not until, f"Rename available <t:{until}:R>.")
+            return await i.response.send_modal(RoomModal(cid, a, r["cfg"], i.guild))
+        if a in PEOPLE or a == "RTC region":
+            view = SafeView(timeout=90)
+            item = (
+                discord.ui.UserSelect(placeholder=a)
+                if a in PEOPLE
+                else discord.ui.Select(options=[discord.SelectOption(label=x) for x in REGIONS])
+            )
+
+            async def submit(j):
+                await run_action(j, cid, a, item.values[0])
+
+            item.callback = submit
+            view.add_item(item)
+            return await i.response.send_message(a, view=view, ephemeral=True)
+        if a == "Find Squad":
+            s = get_guild_settings(i.guild.id)
+            channels = [i.guild.get_channel(s.get(f"lfg_channel_{n}_id")) for n in (1, 2)]
+            channels = list(dict.fromkeys(c for c in channels if isinstance(c, discord.TextChannel)))
+            require(channels, "Configure LFG channels in /panel.")
+            return await i.response.send_message(
+                "Find Squad", view=LfgBuilderView(vc, r, channels), ephemeral=True
+            )
+        await run_action(i, cid, a)
+
+
+class KnockView(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+        for a, label in zip(
+            ("Accept", "Decline", "Blacklist"), ("Пустить", "Отклонить", "В ЧС комнаты"), strict=True
+        ):
+            b = discord.ui.Button(label=label, custom_id="jtc2:knock:" + a)
+            b.callback = partial(self.answer, a)
+            self.add_item(b)
+
+    async def answer(self, a, i):
+        await run_action(i, i.channel_id, a)
+
+
+async def run_action(i, cid, a, value=None):
+    await i.response.defer(ephemeral=True, thinking=True)
+    cooldown(("input", cid, i.user.id), 0.7)
+    async with vc_lock(cid):
+        vc, r = room_for(i, cid)
+        authorize(i, vc, r, a)
+        result = await change(i, vc, r, a, value)
+        if cid in TEMP_VOICE_CACHE and a not in ("Knock", "Call mod", "Watch Together"):
+            queue_refresh(cid)
+    await i.followup.send(result or "Saved.", ephemeral=True)
+
+
+def toggle(items, uid):
+    if uid in items:
+        items.remove(uid)
+        return False
+    items.append(uid)
+    return True
+
+
+async def change(i, vc, r, a, v):
+    g, uid, cid = i.guild, i.user.id, vc.id
+    now = int(time.time())
+    cfg = r["cfg"]
+    if a == "Call mod":
+        ch = g.get_channel(STAFF_CHANNEL or get_guild_settings(g.id).get("antiscam_log_channel_id"))
+        require(ch, "Staff channel not configured.")
+        require(now >= r["alert"], f"Try again <t:{r['alert']}:R>.")
+        cooldown(("alert", g.id, uid), 300)
+        r["alert"] = now + 300
+        roster = " ".join(f"<@{x}>" for x in vc.voice_states)
+        await ch.send(
+            f"Moderator requested by <@{uid}> https://discord.com/channels/{g.id}/{cid}",
+            embed=SizedEmbed(title="Participants", description=roster),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        await save_room(r)
+        return "Moderators notified."
+    if a == "Delete room":
+        await retire(g, cid, vc)
+        return "Room deleted."
+    if a == "Watch Together":
+        require(cfg["use_embedded_activities"], "Activities disabled.")
+        cooldown(("watch", cid), 15)
+        return await get_or_create_watch_together_invite(vc, i.user)
+    require(
+        g.id not in LOCKDOWN_IN_PROGRESS and not await asyncio.to_thread(is_lockdown_active, g.id),
+        "Server lockdown active.",
+    )
+    if a == "Claim":
+        busy = {
+            x["owner_id"] for x in TEMP_VOICE_CACHE.values() if x["guild_id"] == g.id and x["channel_id"] != cid
+        }
+        require(
+            next_owner(r, set(vc.voice_states) - busy, now) == 0,
+            "Owner present, grace active or co-owner available.",
+        )
+        await transfer(vc, r, uid)
+        return "Ownership claimed."
+    p = await asyncio.to_thread(profile, g.id, r["owner_id"])
+    if a == "Knock":
+        require(
+            cfg["locked"]
+            and not cfg["hidden"]
+            and vc.permissions_for(i.user).view_channel
+            and uid not in p["blocked"] + r["bans"]
+            and not here(i.user, cid),
+            "Room unavailable.",
+        )
+        cooldown(("knock", g.id, uid), 90)
+        cooldown(("door", cid), 12)
+        managers = [r["owner_id"]] + r["co"]
+        knock_view = KnockView()
+        msg = await vc.send(
+            " ".join(f"<@{u}>" for u in managers) + f" • <@{uid}> requests access <t:{now + 120}:R>",
+            view=knock_view,
+            allowed_mentions=discord.AllowedMentions(users=[discord.Object(x) for x in managers]),
+        )
+        knock_view.stop()
+        r["requests"] = {k: t for k, t in r["requests"].items() if t[1] > now}
+        r["requests"][str(msg.id)] = [uid, now + 120]
+        await save_room(r)
+        return "Request sent."
+    cooldown(("edit", cid, uid), 1.5)
+    request = a in ("Accept", "Decline", "Blacklist")
+    if request:
+        entry = r["requests"].pop(str(i.message.id), None)
+        require(entry and entry[1] > now, "Request expired or resolved.")
+        if a != "Decline":
+            v = g.get_member(entry[0]) or await g.fetch_member(entry[0])
+            a = "Permit" if a == "Accept" else "Ban"
+    old = cfg.copy()
+    target = None
+    kick = False
+    acl = False
+    result = ""
+    if a in PEOPLE:
+        target = g.get_member(v.id) or await g.fetch_member(v.id)
+        u = target.id
+        require(not target.bot and u not in (uid, r["owner_id"]), "Invalid target.")
+        require(not staff(target) or a in ("Permit", "Trusted ±", "Transfer", "Co-owner ±"), "Protected staff.")
+        require(u not in r["co"] or uid == r["owner_id"], "Protected co-owner.")
+        if a == "Transfer":
+            await transfer(vc, r, u)
+            return "Transferred."
+        if a in ("Kick", "Mute"):
+            require(here(target, cid), "Member is outside the room.")
+        acl = a != "Kick"
+        if a == "Kick":
+            kick = True
+        elif a in ("Mute", "Unmute"):
+            r["muted"] = [x for x in r["muted"] if x != u] + ([u] if a == "Mute" else [])
+        elif a == "Ban" or a == "Block ±":
+            if a == "Ban":
+                if u not in r["bans"]:
+                    r["bans"].append(u)
+                kick = True
+            else:
+                kick = toggle(p["blocked"], u)
+                result = "Blocked permanently." if kick else "Permanent block removed."
+                if kick and u in p["trusted"]:
+                    p["trusted"].remove(u)
+            if kick:
+                for key in ("co", "permit"):
+                    if u in r[key]:
+                        r[key].remove(u)
+        else:
+            require(u not in p["blocked"], "Remove the permanent block first.")
+            if u in r["bans"]:
+                require(uid == r["owner_id"])
+                r["bans"].remove(u)
+            if a == "Permit":
+                if u not in r["permit"]:
+                    r["permit"].append(u)
+            elif a == "Co-owner ±":
+                enabled = toggle(r["co"], u)
+                require(len(r["co"]) <= 3, "Maximum three co-owners.")
+                result = "Co-owner added." if enabled else "Co-owner removed."
+            else:
+                result = "Trusted friend added." if toggle(p["trusted"], u) else "Trusted friend removed."
+    elif a == "Clear bans":
+        r["bans"] = []
+        acl = True
+    elif a == "Mute all ±":
+        ids = {m.id for m in vc.members if not m.bot and not staff(m) and m.id != uid}
+        muted = set(r["muted"])
+        r["muted"] = list(muted - ids if ids <= muted else muted | ids)
+        acl = True
+    elif a in MEDIA:
+        cfg[MEDIA[a]] = not cfg[MEDIA[a]]
+    elif a in ("Lock / Unlock", "Hide / Show"):
+        k = "locked" if a.startswith("Lock") else "hidden"
+        cfg[k] = not cfg[k]
+    elif a == "Rename":
+        cfg["name"] = clean_voice(v)
+    elif a == "Set status":
+        cfg["status"] = clean_voice(v, 500, True)
+    elif a in ("Slowmode", "Limit", "Bitrate"):
+        key, lo, hi = {
+            "Slowmode": ("slow", 0, 21600),
+            "Limit": ("limit", 0, 99),
+            "Bitrate": ("bitrate", 8, int(g.bitrate_limit) // 1000),
+        }[a]
+        require(v.isdecimal() and lo <= int(v) <= hi, f"Enter {lo}–{hi}.")
+        cfg[key] = int(v) * (1000 if key == "bitrate" else 1)
+    elif a in ("−1", "+1", "Unlimited"):
+        cfg["limit"] = 0 if a == "Unlimited" else max(0, min(99, cfg["limit"] + (1 if a == "+1" else -1)))
+    elif a == "RTC region":
+        require(v in REGIONS)
+        cfg["region"] = None if v == "Auto" else v.lower().replace(" ", "-")
+    elif a == "Reset profile":
+        p["settings"] = BASE.copy()
+    elif a in SLOTS:
+        if a.startswith("Save"):
+            p["slots"][a[-1]] = cfg.copy()
+        else:
+            require(a[-1] in p["slots"], "Empty preset.")
+            cfg.update(p["slots"][a[-1]])
+            cfg["name"] = clean_voice(cfg["name"])
+            cfg["status"] = clean_voice(cfg["status"], 500, True)
+            cfg["bitrate"] = min(cfg["bitrate"], int(g.bitrate_limit))
+    edits = {
+        field: cfg[k]
+        for k, field in {
+            "name": "name",
+            "limit": "user_limit",
+            "slow": "slowmode_delay",
+            "region": "rtc_region",
+            "bitrate": "bitrate",
+        }.items()
+        if cfg[k] != old[k]
+    }
+    if acl or any(cfg[k] != old[k] for k in ("locked", "hidden", *MEDIA.values())):
+        edits["overwrites"] = access(g, r, p)
+    if "name" in edits:
+        until = rename_window(r, time.time())
+        require(not until, f"Rename available <t:{until}:R>.")
+        r["renames"] = (r["renames"] + [time.time()])[-2:]
+        r["last_renamed_at"] = now
+    if edits:
+        if "name" in edits:
+            # Reserve before HTTP so a timeout or crash cannot bypass the rolling limit.
+            reservation = deepcopy(TEMP_VOICE_CACHE[cid])
+            reservation.update(renames=r["renames"], last_renamed_at=now)
+            await save_room(reservation)
+        await asyncio.wait_for(vc.edit(**edits), 12)
+    if cfg != old and uid == r["owner_id"]:
+        p["settings"] = cfg.copy()
+    record(r, f"<@{uid}> {a} " + (target.mention if target else cfg["name"] if "name" in edits else ""))
+    await save_room(r, p)
+    if kick and here(target, cid):
+        await target.move_to(None, reason=f"JTC {a} by {uid}")
+    if request:
+        await i.message.edit(content=f"Request resolved by <@{uid}> • {a}", view=None)
+    if cfg["status"] != old["status"] or a == "Set status":
+        try:
+            await vc.edit(status=cfg["status"] or None)
+        except discord.HTTPException:
+            cfg["status"] = old["status"]
+            if uid == r["owner_id"]:
+                p["settings"]["status"] = old["status"]
+            await save_room(r, p)
+            queue_refresh(cid)
+            raise
+    return result
+
+
+@bot.tree.command(name="vc", description="Room controls • choose knock to request access")
+async def vc_cmd(interaction: discord.Interaction, knock: Optional[discord.VoiceChannel] = None):
+    if knock:
+        return await run_action(interaction, knock.id, "Knock")
+    state = interaction.user.voice
+    vc, r = room_for(interaction, state.channel.id if state and state.channel else 0)
+    await interaction.response.send_message(embed=panel(r), view=VoiceControlView(vc.id, r, True), ephemeral=True)
+
+
+async def staff_check(i):
+    require(i.guild and staff(i.user), "Staff only.")
+    await i.response.defer(ephemeral=True, thinking=True)
+
+
+@bot.tree.command(name="vc_inspect", description="Staff • view the room journal")
+async def inspect_room(interaction: discord.Interaction, channel: Optional[discord.VoiceChannel] = None):
+    await staff_check(interaction)
+    channel = channel or getattr(interaction.user.voice, "channel", None)
+    vc, r = room_for(interaction, getattr(channel, "id", 0))
+    header = f"{vc.mention} • Owner <@{r['owner_id']}> • Co-owners " + ", ".join(map(str, r["co"]))
+    lines = [header] + [f"<t:{ts}:f> <t:{ts}:R> {event}" for ts, event in reversed(r["log"])]
+    body = ""
+    for line in lines:
+        if len(body) + len(line) > 3900:
+            await interaction.followup.send(embed=SizedEmbed(description=body), ephemeral=True)
+            body = ""
+        body += line + "\n"
+    await interaction.followup.send(embed=SizedEmbed(description=body), ephemeral=True)
+
+
+@bot.tree.command(name="vc_close", description="Staff • close a temporary room")
+async def close_room(interaction: discord.Interaction, channel: Optional[discord.VoiceChannel] = None):
+    await staff_check(interaction)
+    channel = channel or getattr(interaction.user.voice, "channel", None)
+    require(channel, "Choose a room.")
+    async with vc_lock(channel.id):
+        vc, _ = room_for(interaction, channel.id)
+        await retire(interaction.guild, vc.id, vc)
+    await interaction.followup.send("Room closed.", ephemeral=True)
+
+
+@bot.tree.command(
+    name="vc_ban", description="Staff • stop room creation. Duration examples 30m, 4h, 7d. Omit for permanent."
+)
+async def ban_creator(
+    interaction: discord.Interaction,
+    user: discord.Member,
+    duration: Optional[str] = None,
+    reason: app_commands.Range[str, 1, 300] = "No reason supplied",
+):
+    await staff_check(interaction)
+    require(not staff(user) and not user.bot, "Protected member.")
+    until = 0
+    if duration:
+        m = re.fullmatch(r"([1-9]\d{0,3})([mhd])", duration.lower())
+        require(m, "Use 30m, 4h or 7d.")
+        until = int(time.time()) + int(m[1]) * {"m": 60, "h": 3600, "d": 86400}[m[2]]
+    await asyncio.to_thread(
+        policy, interaction.guild.id, user.id, dict(until=until, reason=reason, actor=interaction.user.id)
+    )
+    await interaction.followup.send(
+        f"Creation blocked for {user.mention} " + (f"until <t:{until}:R>" if until else "permanently."),
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="vc_unban", description="Staff • allow room creation")
+async def unban_creator(interaction: discord.Interaction, user: discord.Member):
+    await staff_check(interaction)
+    await asyncio.to_thread(policy, interaction.guild.id, user.id, {})
+    await interaction.followup.send("Creation ban removed.", ephemeral=True)
+
+
+@bot.tree.command(name="vc_lockdown", description="Staff • pause or resume room creation")
+async def lockdown_voice(interaction: discord.Interaction, enabled: bool):
+    await staff_check(interaction)
+    await asyncio.to_thread(policy, interaction.guild.id, 0, {"until": 0} if enabled else {})
+    await interaction.followup.send("Creation paused." if enabled else "Creation enabled.", ephemeral=True)
 
 
 # -------------------------------------------------------------
@@ -4729,7 +5122,7 @@ def build_post_embed(
     footer_text: str = "",
 ) -> discord.Embed:
     style = POST_STYLES.get(style_key, POST_STYLES["announcement"])
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title=title.strip() if title.strip() else None,
         description=description.strip(),
         color=style["color"],
@@ -4828,6 +5221,8 @@ def load_post_data_from_message(message: discord.Message) -> Dict[str, Any]:
             "button_label": row[5] or "",
             "button_url": row[6] or "",
         }
+    require(not any(getattr(component,"custom_id",None) for row in message.components
+                    for component in getattr(row,"children",[])),"Interactive panels cannot be edited as posts.")
     emb = message.embeds[0] if message.embeds else None
     btn_label, btn_url = "", ""
     for row_comp in message.components:
@@ -4847,7 +5242,7 @@ def load_post_data_from_message(message: discord.Message) -> Dict[str, Any]:
     }
 
 
-class PostComposerModal(discord.ui.Modal):
+class PostComposerModal(SafeModal):
     def __init__(
         self,
         style_key: str,
@@ -4933,10 +5328,11 @@ class PostComposerModal(discord.ui.Modal):
         )
         view = build_link_view(btn_label, btn_url)
 
+        await interaction.response.defer(ephemeral=True,thinking=True)
         if self.edit_message:
             try:
                 await self.edit_message.edit(embed=embed, view=view)
-                save_custom_post(
+                await asyncio.to_thread(save_custom_post,
                     self.edit_message.id,
                     self.edit_message.channel.id,
                     interaction.guild.id,
@@ -4948,19 +5344,19 @@ class PostComposerModal(discord.ui.Modal):
                     btn_label,
                     btn_url,
                 )
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"✅ Post updated! [Jump to Message]({self.edit_message.jump_url})",
                     ephemeral=True,
                 )
             except Exception as e:
-                await interaction.response.send_message(f"❌ Failed to edit post: `{e}`", ephemeral=True)
+                await interaction.followup.send(f"❌ Failed to edit post: `{type(e).__name__}`", ephemeral=True)
             return
 
         content = self.ping_role.mention if self.ping_role else None
         allowed = discord.AllowedMentions(roles=True) if self.ping_role else discord.AllowedMentions.none()
         try:
             sent = await self.target_channel.send(content=content, embed=embed, view=view, allowed_mentions=allowed)
-            save_custom_post(
+            await asyncio.to_thread(save_custom_post,
                 sent.id,
                 self.target_channel.id,
                 interaction.guild.id,
@@ -4972,15 +5368,15 @@ class PostComposerModal(discord.ui.Modal):
                 btn_label,
                 btn_url,
             )
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ Published in {self.target_channel.mention}! [Jump to Post]({sent.jump_url})",
                 ephemeral=True,
             )
         except Exception as e:
-            await interaction.response.send_message(f"❌ Could not send post: `{e}`", ephemeral=True)
+            await interaction.followup.send(f"❌ Could not send post: `{type(e).__name__}`", ephemeral=True)
 
 
-class StyleSwitcherView(discord.ui.View):
+class StyleSwitcherView(SafeView):
     def __init__(self, target_message: discord.Message, post_data: Dict[str, Any]):
         super().__init__(timeout=120)
         self.target_message = target_message
@@ -4999,6 +5395,7 @@ class StyleSwitcherView(discord.ui.View):
         self.add_item(select)
 
     async def on_style_selected(self, interaction: discord.Interaction):
+        await interaction.response.defer()
         new_style = interaction.data["values"][0]
         self.post_data["style"] = new_style
         embed = build_post_embed(
@@ -5011,7 +5408,7 @@ class StyleSwitcherView(discord.ui.View):
         )
         view = build_link_view(self.post_data["button_label"], self.post_data["button_url"])
         await self.target_message.edit(embed=embed, view=view)
-        save_custom_post(
+        await asyncio.to_thread(save_custom_post,
             self.target_message.id,
             self.target_message.channel.id,
             interaction.guild.id,
@@ -5023,30 +5420,30 @@ class StyleSwitcherView(discord.ui.View):
             self.post_data["button_label"],
             self.post_data["button_url"],
         )
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             content=f"✅ Style changed to **{POST_STYLES[new_style]['name']}**!",
             view=None,
         )
 
     @discord.ui.button(label="Pin / Unpin", style=discord.ButtonStyle.secondary, emoji="📌", row=1)
     async def pin_post_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True,thinking=True)
         try:
             if self.target_message.pinned:
                 await self.target_message.unpin()
-                await interaction.response.send_message("📌 Post unpinned.", ephemeral=True)
+                await interaction.followup.send("📌 Post unpinned.", ephemeral=True)
             else:
                 await self.target_message.pin()
-                await interaction.response.send_message("📌 Post pinned!", ephemeral=True)
+                await interaction.followup.send("📌 Post pinned!", ephemeral=True)
         except discord.Forbidden:
-            await interaction.response.send_message("❌ Missing `Manage Messages` permission to pin.", ephemeral=True)
+            await interaction.followup.send("❌ Missing `Manage Messages` permission to pin.", ephemeral=True)
 
     @discord.ui.button(label="Delete Post", style=discord.ButtonStyle.danger, emoji="🗑️", row=1)
     async def delete_post_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
         await self.target_message.delete()
-        with get_db() as conn:
-            conn.execute("DELETE FROM custom_posts WHERE message_id = ?", (self.target_message.id,))
-            conn.commit()
-        await interaction.response.edit_message(content="🗑️ Post deleted.", view=None)
+        await asyncio.to_thread(sql,"DELETE FROM custom_posts WHERE message_id=?",(self.target_message.id,))
+        await interaction.edit_original_response(content="Post deleted.",view=None)
 
 
 # -------------------------------------------------------------
@@ -5098,9 +5495,9 @@ def build_poll_embed(
 
     lines.append(f"\n{' • '.join(meta_parts)}")
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title=f"📊 {question.strip()}",
-        description="\n".join(lines),
+        description="\n".join(lines)[:4096],
         color=0x95A5A6 if is_closed else 0x5865F2,
         timestamp=datetime.now(timezone.utc),
     )
@@ -5114,7 +5511,7 @@ def build_poll_embed(
     return embed
 
 
-class PollView(discord.ui.View):
+class PollView(SafeView):
     def __init__(self, option_count: int = 5, closed: bool = False):
         super().__init__(timeout=None)
         for idx in range(min(max(option_count, 2), 5)):
@@ -5210,7 +5607,7 @@ def schedule_debounced_poll_refresh(guild: Optional[discord.Guild], message: dis
     async def _worker():
         await asyncio.sleep(1.5)
         try:
-            state = get_poll_state(msg_id)
+            state = await asyncio.to_thread(get_poll_state,msg_id)
             if state:
                 await refresh_poll_message(guild, message, state)
         except Exception:
@@ -5227,53 +5624,59 @@ async def handle_poll_vote(interaction: discord.Interaction, option_idx: int):
     msg_id = interaction.message.id
     user_id = interaction.user.id
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("SELECT options_packed, allow_multiple, is_closed FROM polls WHERE message_id = ?", (msg_id,))
-        row = c.fetchone()
-        if not row:
-            return await interaction.response.send_message("❌ Poll data not found.", ephemeral=True)
-        options = unpack_options(row[0])
-        allow_multiple = bool(row[1])
-        is_closed = bool(row[2])
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    def cast_vote_db():
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            c = conn.cursor()
+            c.execute("SELECT options_packed, allow_multiple, is_closed, ends_at FROM polls WHERE message_id = ?", (msg_id,))
+            row = c.fetchone()
+            if not row:
+                raise RoomError("❌ Poll data not found.")
+            options = unpack_options(row[0])
+            allow_multiple = bool(row[1])
+            is_closed = bool(row[2]) or (row[3] and row[3]<=time.time())
 
-        if is_closed:
-            return await interaction.response.send_message("🔒 This poll has already ended.", ephemeral=True)
-        if option_idx >= len(options):
-            return await interaction.response.send_message("❌ Invalid option.", ephemeral=True)
+            if is_closed:
+                raise RoomError("🔒 This poll has already ended.")
+            if option_idx < 0 or option_idx >= len(options):
+                raise RoomError("❌ Invalid option.")
 
-        c.execute(
-            "SELECT 1 FROM poll_votes WHERE message_id = ? AND user_id = ? AND option_index = ?",
-            (msg_id, user_id, option_idx),
-        )
-        already_voted_this = c.fetchone() is not None
+            c.execute(
+                "SELECT 1 FROM poll_votes WHERE message_id = ? AND user_id = ? AND option_index = ?",
+                (msg_id, user_id, option_idx),
+            )
+            already_voted_this = c.fetchone() is not None
 
-        if allow_multiple:
-            if already_voted_this:
-                c.execute(
-                    "DELETE FROM poll_votes WHERE message_id = ? AND user_id = ? AND option_index = ?",
-                    (msg_id, user_id, option_idx),
-                )
-                feedback = f"➖ Removed vote for **{options[option_idx]}**."
+            if allow_multiple:
+                if already_voted_this:
+                    c.execute(
+                        "DELETE FROM poll_votes WHERE message_id = ? AND user_id = ? AND option_index = ?",
+                        (msg_id, user_id, option_idx),
+                    )
+                    feedback = f"➖ Removed vote for **{options[option_idx]}**."
+                else:
+                    c.execute(
+                        "INSERT INTO poll_votes (message_id, user_id, option_index) VALUES (?, ?, ?)",
+                        (msg_id, user_id, option_idx),
+                    )
+                    feedback = f"✅ Voted for **{options[option_idx]}**!"
             else:
-                c.execute(
-                    "INSERT INTO poll_votes (message_id, user_id, option_index) VALUES (?, ?, ?)",
-                    (msg_id, user_id, option_idx),
-                )
-                feedback = f"✅ Voted for **{options[option_idx]}**!"
-        else:
-            c.execute("DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?", (msg_id, user_id))
-            if already_voted_this:
-                feedback = f"➖ Removed your vote from **{options[option_idx]}**."
-            else:
-                c.execute(
-                    "INSERT INTO poll_votes (message_id, user_id, option_index) VALUES (?, ?, ?)",
-                    (msg_id, user_id, option_idx),
-                )
-                feedback = f"✅ Vote recorded: **{options[option_idx]}**!"
-        conn.commit()
+                c.execute("DELETE FROM poll_votes WHERE message_id = ? AND user_id = ?", (msg_id, user_id))
+                if already_voted_this:
+                    feedback = f"➖ Removed your vote from **{options[option_idx]}**."
+                else:
+                    c.execute(
+                        "INSERT INTO poll_votes (message_id, user_id, option_index) VALUES (?, ?, ?)",
+                        (msg_id, user_id, option_idx),
+                    )
+                    feedback = f"✅ Vote recorded: **{options[option_idx]}**!"
+            conn.commit()
+        return feedback
+    feedback = await asyncio.to_thread(cast_vote_db)
 
-    await interaction.response.send_message(feedback, ephemeral=True)
+
+    await interaction.followup.send(feedback, ephemeral=True)
     schedule_debounced_poll_refresh(interaction.guild, interaction.message)
 
 
@@ -5281,7 +5684,7 @@ async def handle_poll_close(interaction: discord.Interaction):
     if not interaction.message or not interaction.guild:
         return
     msg_id = interaction.message.id
-    state = get_poll_state(msg_id)
+    state = await asyncio.to_thread(get_poll_state,msg_id)
     if not state:
         return await interaction.response.send_message("❌ Poll not found.", ephemeral=True)
 
@@ -5293,17 +5696,16 @@ async def handle_poll_close(interaction: discord.Interaction):
             ephemeral=True,
         )
 
-    with get_db() as conn:
-        conn.execute("UPDATE polls SET is_closed = 1 WHERE message_id = ?", (msg_id,))
-        conn.commit()
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    await asyncio.to_thread(sql,"UPDATE polls SET is_closed=1 WHERE message_id=?",(msg_id,))
+    state = await asyncio.to_thread(get_poll_state,msg_id)
 
-    state["is_closed"] = True
-    await interaction.response.defer(ephemeral=True)
+
     await refresh_poll_message(interaction.guild, interaction.message, state)
     await interaction.followup.send("🔒 Poll closed and final results locked!", ephemeral=True)
 
 
-class PollCreatorModal(discord.ui.Modal, title="Create Community Poll"):
+class PollCreatorModal(SafeModal, title="Create Community Poll"):
     def __init__(
         self,
         target_channel: discord.TextChannel,
@@ -5365,33 +5767,37 @@ class PollCreatorModal(discord.ui.Modal, title="Create Community Poll"):
             image_url=self.image_url,
         )
         view = PollView(option_count=len(options), closed=False)
+        await interaction.response.defer(ephemeral=True,thinking=True)
         sent = await self.target_channel.send(embed=embed, view=view)
 
-        with get_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO polls (
-                    message_id, channel_id, guild_id, creator_id, question,
-                    description, options_packed, image_url, allow_multiple, ends_at, is_closed
+        def insert_poll_db():
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO polls (
+                        message_id, channel_id, guild_id, creator_id, question,
+                        description, options_packed, image_url, allow_multiple, ends_at, is_closed
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                    """,
+                    (
+                        sent.id,
+                        self.target_channel.id,
+                        interaction.guild.id,
+                        interaction.user.id,
+                        self.question_input.value.strip(),
+                        self.desc_input.value.strip(),
+                        pack_options(options),
+                        self.image_url,
+                        1 if self.allow_multiple else 0,
+                        ends_at,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                """,
-                (
-                    sent.id,
-                    self.target_channel.id,
-                    interaction.guild.id,
-                    interaction.user.id,
-                    self.question_input.value.strip(),
-                    self.desc_input.value.strip(),
-                    pack_options(options),
-                    self.image_url,
-                    1 if self.allow_multiple else 0,
-                    ends_at,
-                ),
-            )
-            conn.commit()
+                conn.commit()
+        await asyncio.to_thread(insert_poll_db)
 
-        await interaction.response.send_message(
+
+        await interaction.followup.send(
             f"✅ Poll launched in {self.target_channel.mention}! [Jump to Poll]({sent.jump_url})",
             ephemeral=True,
         )
@@ -5449,7 +5855,7 @@ def build_event_embed(
     )
     header_parts.append(f"\n{status_line}")
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title=f"📅 {title.strip()}",
         description="\n".join(header_parts),
         color=0x2ECC71 if started else 0xEB459E,
@@ -5463,7 +5869,7 @@ def build_event_embed(
     return embed
 
 
-class EventFollowView(discord.ui.View):
+class EventFollowView(SafeView):
     def __init__(self, count: int = 0, disabled: bool = False):
         super().__init__(timeout=None)
         btn = discord.ui.Button(
@@ -5480,56 +5886,64 @@ class EventFollowView(discord.ui.View):
         if not interaction.message or not interaction.guild or not isinstance(interaction.user, discord.Member):
             return
         msg_id = interaction.message.id
-        with get_db() as conn:
-            c = conn.cursor()
-            c.execute(
-                """
-                SELECT role_id, title, subtitle, description, image_url, start_ts, remind_minutes, started
-                FROM scheduled_events WHERE message_id = ?
-                """,
-                (msg_id,),
-            )
-            ev = c.fetchone()
-            if not ev:
-                return await interaction.response.send_message("❌ Event data not found.", ephemeral=True)
-
-            role_id, title, subtitle, desc, img_url, start_ts, remind_min, started = ev
-            c.execute(
-                "SELECT 1 FROM event_followers WHERE message_id = ? AND user_id = ?",
-                (msg_id, interaction.user.id),
-            )
-            is_following = c.fetchone() is not None
-
-            role = interaction.guild.get_role(role_id) if role_id else None
-            if is_following:
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        def toggle_follow_db():
+            with get_db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                c = conn.cursor()
                 c.execute(
-                    "DELETE FROM event_followers WHERE message_id = ? AND user_id = ?",
+                    """
+                    SELECT role_id, title, subtitle, description, image_url, start_ts, remind_minutes, started
+                    FROM scheduled_events WHERE message_id = ?
+                    """,
+                    (msg_id,),
+                )
+                ev = c.fetchone()
+                if not ev:
+                    raise RoomError("❌ Event data not found.")
+
+                role_id, title, subtitle, desc, img_url, start_ts, remind_min, started = ev
+                c.execute(
+                    "SELECT 1 FROM event_followers WHERE message_id = ? AND user_id = ?",
                     (msg_id, interaction.user.id),
                 )
-                if role and role in interaction.user.roles:
-                    try:
-                        await interaction.user.remove_roles(role, reason="Unfollowed scheduled event")
-                    except Exception:
-                        pass
-                reply_text = f"🔕 You unfollowed **{title}**."
-            else:
-                c.execute(
-                    "INSERT INTO event_followers (message_id, user_id) VALUES (?, ?)",
-                    (msg_id, interaction.user.id),
-                )
-                if role and role not in interaction.user.roles:
-                    try:
-                        await interaction.user.add_roles(role, reason="Followed scheduled event")
-                    except Exception:
-                        pass
-                reply_text = (
-                    f"🔔 You are now following **{title}**! "
-                    f"You will be pinged **{remind_min} min** before start."
-                )
+                is_following = c.fetchone() is not None
 
-            c.execute("SELECT COUNT(*) FROM event_followers WHERE message_id = ?", (msg_id,))
-            new_count = c.fetchone()[0]
-            conn.commit()
+                role = interaction.guild.get_role(role_id) if role_id else None
+                require(not started and start_ts>time.time(),"This event has started.")
+                require(safe_role(role),"Event role unavailable.")
+                if is_following:
+                    c.execute(
+                        "DELETE FROM event_followers WHERE message_id = ? AND user_id = ?",
+                        (msg_id, interaction.user.id),
+                    )
+
+
+
+                    reply_text = f"🔕 You unfollowed **{title}**."
+                else:
+                    c.execute(
+                        "INSERT INTO event_followers (message_id, user_id) VALUES (?, ?)",
+                        (msg_id, interaction.user.id),
+                    )
+
+
+
+                    reply_text = (
+                        f"🔔 You are now following **{title}**! "
+                        f"You will be pinged **{remind_min} min** before start."
+                    )
+
+                c.execute("SELECT COUNT(*) FROM event_followers WHERE message_id = ?", (msg_id,))
+                new_count = c.fetchone()[0]
+                conn.commit()
+            return role,is_following,title,subtitle,desc,start_ts,new_count,img_url,started,reply_text
+        role,is_following,title,subtitle,desc,start_ts,new_count,img_url,started,reply_text = await asyncio.to_thread(toggle_follow_db)
+        if is_following:
+            await interaction.user.remove_roles(role,reason="Event unfollowed")
+        else:
+            await interaction.user.add_roles(role,reason="Event followed")
+
 
         embed = build_event_embed(
             guild=interaction.guild,
@@ -5542,14 +5956,14 @@ class EventFollowView(discord.ui.View):
             started=bool(started),
         )
         view = EventFollowView(count=new_count, disabled=bool(started))
-        await interaction.response.send_message(reply_text, ephemeral=True)
+        await interaction.followup.send(reply_text, ephemeral=True)
         try:
             await interaction.message.edit(embed=embed, view=view)
         except Exception:
             pass
 
 
-class EventComposerModal(discord.ui.Modal):
+class EventComposerModal(SafeModal):
     def __init__(
         self,
         target_channel: discord.TextChannel,
@@ -5612,26 +6026,32 @@ class EventComposerModal(discord.ui.Modal):
                 ephemeral=True,
             )
 
+        await interaction.response.defer(ephemeral=True,thinking=True)
         if self.edit_message:
-            with get_db() as conn:
-                c = conn.cursor()
-                c.execute("SELECT COUNT(*) FROM event_followers WHERE message_id = ?", (self.edit_message.id,))
-                f_count = c.fetchone()[0]
-                c.execute(
-                    """
-                    UPDATE scheduled_events
-                    SET title = ?, subtitle = ?, description = ?, start_ts = ?, reminded = 0, started = 0
-                    WHERE message_id = ?
-                    """,
-                    (
-                        self.title_input.value.strip(),
-                        self.subtitle_input.value.strip(),
-                        self.desc_input.value.strip(),
-                        start_ts,
-                        self.edit_message.id,
-                    ),
-                )
-                conn.commit()
+            def edit_event_db():
+                with get_db() as conn:
+                    c = conn.cursor()
+                    c.execute("SELECT COUNT(*) FROM event_followers WHERE message_id = ?", (self.edit_message.id,))
+                    f_count = c.fetchone()[0]
+                    c.execute(
+                        """
+                        UPDATE scheduled_events
+                        SET title = ?, subtitle = ?, description = ?, start_ts = ?, reminded = 0, started = 0
+                        WHERE message_id = ?
+                        """,
+                        (
+                            self.title_input.value.strip(),
+                            self.subtitle_input.value.strip(),
+                            self.desc_input.value.strip(),
+                            start_ts,
+                            self.edit_message.id,
+                        ),
+                    )
+                    conn.commit()
+                return f_count
+            f_count = await asyncio.to_thread(edit_event_db)
+
+
             embed = build_event_embed(
                 guild=interaction.guild,
                 title=self.title_input.value,
@@ -5643,7 +6063,7 @@ class EventComposerModal(discord.ui.Modal):
                 started=False,
             )
             await self.edit_message.edit(embed=embed, view=EventFollowView(count=f_count, disabled=False))
-            return await interaction.response.send_message("✅ Event updated!", ephemeral=True)
+            return await interaction.followup.send("✅ Event updated!", ephemeral=True)
 
         embed = build_event_embed(
             guild=interaction.guild,
@@ -5656,31 +6076,34 @@ class EventComposerModal(discord.ui.Modal):
             started=False,
         )
         sent = await self.target_channel.send(embed=embed, view=EventFollowView(count=0, disabled=False))
-        with get_db() as conn:
-            conn.execute(
-                """
-                INSERT INTO scheduled_events (
-                    message_id, channel_id, guild_id, role_id, title,
-                    subtitle, description, image_url, start_ts, remind_minutes, reminded, started
+        def insert_event_db():
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO scheduled_events (
+                        message_id, channel_id, guild_id, role_id, title,
+                        subtitle, description, image_url, start_ts, remind_minutes, reminded, started
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
+                    """,
+                    (
+                        sent.id,
+                        self.target_channel.id,
+                        interaction.guild.id,
+                        self.role.id,
+                        self.title_input.value.strip(),
+                        self.subtitle_input.value.strip(),
+                        self.desc_input.value.strip(),
+                        self.image_url,
+                        start_ts,
+                        self.remind_before,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
-                """,
-                (
-                    sent.id,
-                    self.target_channel.id,
-                    interaction.guild.id,
-                    self.role.id,
-                    self.title_input.value.strip(),
-                    self.subtitle_input.value.strip(),
-                    self.desc_input.value.strip(),
-                    self.image_url,
-                    start_ts,
-                    self.remind_before,
-                ),
-            )
-            conn.commit()
+                conn.commit()
+        await asyncio.to_thread(insert_event_db)
 
-        await interaction.response.send_message(
+
+        await interaction.followup.send(
             f"✅ Event scheduled for <t:{start_ts}:F>! [Jump to Event]({sent.jump_url})",
             ephemeral=True,
         )
@@ -5700,7 +6123,7 @@ def build_showcase_embed(message: discord.Message, stars: int) -> discord.Embed:
     content = message.content.strip()
     formatted = f">>> {content}" if content else "*[Media Submission]*"
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         description=f"**{badge}**\n{formatted}",
         color=color,
         timestamp=message.created_at,
@@ -5760,71 +6183,41 @@ async def process_starboard_reaction(payload: discord.RawReactionActionEvent, is
 
     lock = STARBOARD_LOCKS.setdefault(payload.guild_id, asyncio.Lock())
     async with lock:
-        with get_db() as conn:
-            c = conn.cursor()
-            orig_id: Optional[int] = None
-            showcase_msg_id: Optional[int] = None
-
-            if payload.channel_id == ideas_ch_id:
-                orig_id = payload.message_id
-                c.execute(
-                    "SELECT showcase_message_id FROM starboard_entries WHERE orig_message_id = ?",
-                    (orig_id,),
-                )
-                row = c.fetchone()
-                showcase_msg_id = row[0] if row else None
-
-                if showcase_msg_id and is_add:
-                    try:
-                        ch = guild.get_channel(ideas_ch_id)
-                        if isinstance(ch, discord.TextChannel):
-                            orig_msg = await ch.fetch_message(orig_id)
-                            star_react = discord.utils.get(orig_msg.reactions, emoji="⭐")
-                            stars = star_react.count if star_react else threshold
-                            showcase_ch = guild.get_channel(showcase_ch_id)
-                            if isinstance(showcase_ch, discord.TextChannel):
-                                sc_msg = await showcase_ch.fetch_message(showcase_msg_id)
-                                await sc_msg.edit(
-                                    embed=build_showcase_embed(orig_msg, stars),
-                                    view=build_showcase_view(orig_msg.jump_url, stars),
-                                )
-                            c.execute(
-                                "UPDATE starboard_entries SET stars_count = ? WHERE orig_message_id = ?",
-                                (stars, orig_id),
-                            )
-                            conn.commit()
-                    except Exception:
-                        pass
-                elif not showcase_msg_id and is_add:
-                    try:
-                        ch = guild.get_channel(ideas_ch_id)
-                        showcase_ch = guild.get_channel(showcase_ch_id)
-                        if isinstance(ch, discord.TextChannel) and isinstance(showcase_ch, discord.TextChannel):
-                            orig_msg = await ch.fetch_message(orig_id)
-                            star_react = discord.utils.get(orig_msg.reactions, emoji="⭐")
-                            stars = star_react.count if star_react else 0
-                            if stars >= threshold:
-                                sent = await showcase_ch.send(
-                                    embed=build_showcase_embed(orig_msg, stars),
-                                    view=build_showcase_view(orig_msg.jump_url, stars),
-                                )
-                                c.execute(
-                                    """
-                                    INSERT OR REPLACE INTO starboard_entries
-                                    (orig_message_id, showcase_message_id, guild_id, channel_id, stars_count)
-                                    VALUES (?, ?, ?, ?, ?)
-                                    """,
-                                    (orig_id, sent.id, guild.id, ideas_ch_id, stars),
-                                )
-                                conn.commit()
-                    except Exception:
-                        pass
+        if payload.channel_id!=ideas_ch_id:
+            return
+        orig_id = payload.message_id
+        ch = guild.get_channel(ideas_ch_id)
+        showcase = guild.get_channel(showcase_ch_id)
+        if not isinstance(ch,discord.TextChannel) or not isinstance(showcase,discord.TextChannel):
+            return
+        row = await asyncio.to_thread(sql,"SELECT showcase_message_id FROM starboard_entries WHERE orig_message_id=?",(orig_id,),True)
+        if not row and not is_add:
+            return
+        try:
+            msg = await ch.fetch_message(orig_id)
+            reaction = discord.utils.get(msg.reactions,emoji="⭐")
+            stars = max(0,reaction.count-int(reaction.me)) if reaction else 0
+            card = dict(embed=build_showcase_embed(msg,stars),view=build_showcase_view(msg.jump_url,stars))
+            if row:
+                try:
+                    await showcase.get_partial_message(row[0]).edit(**card)
+                    await asyncio.to_thread(sql,"UPDATE starboard_entries SET stars_count=? WHERE orig_message_id=?",(stars,orig_id))
+                    return
+                except discord.NotFound:
+                    await asyncio.to_thread(sql,"DELETE FROM starboard_entries WHERE orig_message_id=?",(orig_id,))
+            if stars>=threshold:
+                sent = await showcase.send(**card)
+                await asyncio.to_thread(sql,"""INSERT OR REPLACE INTO starboard_entries
+                    (orig_message_id,showcase_message_id,guild_id,channel_id,stars_count) VALUES(?,?,?,?,?)""",
+                    (orig_id,sent.id,guild.id,ideas_ch_id,stars))
+        except discord.HTTPException as exc:
+            report("showcase",exc)
 
 
 # -------------------------------------------------------------
 # 13B. Exclusive Reaction Roles System (Polished Card UI)
 # -------------------------------------------------------------
-REACTION_ROLE_LOCKS: Dict[Tuple[int, int], asyncio.Lock] = {}
+REACTION_ROLE_LOCKS = weakref.WeakValueDictionary()
 
 
 def resolve_emoji_from_raw(guild: discord.Guild, raw: str) -> Optional[Any]:
@@ -5873,7 +6266,7 @@ def build_reaction_role_embed(
         "-# Click a reaction below to claim your role • Selecting another automatically switches it"
     )
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title=display_title,
         description="\n\n".join(desc_blocks),
         color=color,
@@ -5930,7 +6323,7 @@ def build_reaction_role_embed(
     return embed
 
 
-class ReactionRoleAddOptionModal(discord.ui.Modal, title="Bind Emoji to Selected Role"):
+class ReactionRoleAddOptionModal(SafeModal, title="Bind Emoji to Selected Role"):
     emoji_input = discord.ui.TextInput(
         label="Emoji (Custom :name: or Standard Emoji)",
         style=discord.TextStyle.short,
@@ -5984,7 +6377,7 @@ class ReactionRoleAddOptionModal(discord.ui.Modal, title="Bind Emoji to Selected
         )
 
 
-class ReactionRoleEditTextModal(discord.ui.Modal, title="Edit Post Title & Description"):
+class ReactionRoleEditTextModal(SafeModal, title="Edit Post Title & Description"):
     title_input = discord.ui.TextInput(
         label="Post Title",
         style=discord.TextStyle.short,
@@ -6025,7 +6418,7 @@ class ReactionRoleEditTextModal(discord.ui.Modal, title="Edit Post Title & Descr
         )
 
 
-class ReactionRoleQuickEmojiSelectView(discord.ui.View):
+class ReactionRoleQuickEmojiSelectView(SafeView):
     def __init__(self, builder: "ReactionRoleBuilderView", role: discord.Role, guild_emojis: List[discord.Emoji]):
         super().__init__(timeout=90)
         self.builder = builder
@@ -6084,7 +6477,7 @@ class ReactionRoleQuickEmojiSelectView(discord.ui.View):
                 pass
 
 
-class ReactionRoleBuilderView(discord.ui.View):
+class ReactionRoleBuilderView(SafeView):
     def __init__(
         self,
         guild: discord.Guild,
@@ -6157,6 +6550,7 @@ class ReactionRoleBuilderView(discord.ui.View):
     )
     async def pick_role_to_add(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
         role = select.values[0]
+        require(safe_role(role,interaction.user),"Choose a non-privileged role below your role and the bot.")
         if role.is_default():
             return await interaction.response.send_message("❌ Cannot assign `@everyone`.", ephemeral=True)
         if self.guild.me and self.guild.me.top_role <= role:
@@ -6237,38 +6631,41 @@ class ReactionRoleBuilderView(discord.ui.View):
         try:
             sent = await self.target_channel.send(embed=embed)
         except Exception as e:
-            return await interaction.followup.send(f"❌ Failed to send message: `{e}`", ephemeral=True)
+            return await interaction.followup.send(f"❌ Failed to send message: `{type(e).__name__}`", ephemeral=True)
 
         req_packed = ",".join(str(rid) for rid in self.required_role_ids)
-        with get_db() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO reaction_role_panels (
-                    message_id, channel_id, guild_id, title, description, image_url, color, required_role_ids
+        def insert_panel_db():
+            with get_db() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO reaction_role_panels (
+                        message_id, channel_id, guild_id, title, description, image_url, color, required_role_ids
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sent.id,
+                        self.target_channel.id,
+                        self.guild.id,
+                        self.title,
+                        self.description,
+                        self.image_url,
+                        self.color,
+                        req_packed,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    sent.id,
-                    self.target_channel.id,
-                    self.guild.id,
-                    self.title,
-                    self.description,
-                    self.image_url,
-                    self.color,
-                    req_packed,
-                ),
-            )
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO reaction_role_items (
-                    message_id, emoji_key, emoji_raw, role_id, label
+                conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO reaction_role_items (
+                        message_id, emoji_key, emoji_raw, role_id, label
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    [(sent.id, ek, er, rid, lbl) for ek, er, rid, lbl in db_items],
                 )
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                [(sent.id, ek, er, rid, lbl) for ek, er, rid, lbl in db_items],
-            )
-            conn.commit()
+                conn.commit()
+        await asyncio.to_thread(insert_panel_db)
+
 
         failed_reacts: List[str] = []
         for _, disp_em, _, _, em_obj in self.items:
@@ -6297,20 +6694,24 @@ async def process_reaction_role_event(payload: discord.RawReactionActionEvent, i
     if bot.user and payload.user_id == bot.user.id:
         return
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT required_role_ids FROM reaction_role_panels WHERE message_id = ?",
-            (payload.message_id,),
-        )
-        panel_row = c.fetchone()
-        if not panel_row:
-            return
-        c.execute(
-            "SELECT emoji_key, emoji_raw, role_id FROM reaction_role_items WHERE message_id = ?",
-            (payload.message_id,),
-        )
-        rows = c.fetchall()
+    def lookup_panel_db():
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute(
+                "SELECT required_role_ids FROM reaction_role_panels WHERE message_id = ?",
+                (payload.message_id,),
+            )
+            panel_row = c.fetchone()
+            if not panel_row:
+                return None, []
+            c.execute(
+                "SELECT emoji_key, emoji_raw, role_id FROM reaction_role_items WHERE message_id = ?",
+                (payload.message_id,),
+            )
+            rows = c.fetchall()
+        return panel_row,rows
+    panel_row,rows = await asyncio.to_thread(lookup_panel_db)
+
 
     if not rows:
         return
@@ -6341,9 +6742,11 @@ async def process_reaction_role_event(payload: discord.RawReactionActionEvent, i
         try:
             _, target_role_id = panel_map[clicked_key]
             target_role = guild.get_role(target_role_id)
+            if not safe_role(target_role):
+                return
 
             if not is_add:
-                if target_role and target_role in member.roles:
+                if safe_role(target_role) and target_role in member.roles:
                     try:
                         await member.remove_roles(target_role, reason="Reaction role unselected")
                     except Exception:
@@ -6367,7 +6770,7 @@ async def process_reaction_role_event(payload: discord.RawReactionActionEvent, i
             all_panel_role_ids = {rid for _, rid in panel_map.values()}
             roles_to_remove = [
                 r for r in member.roles
-                if r.id in all_panel_role_ids and r.id != target_role_id
+                if safe_role(r) and r.id in all_panel_role_ids and r.id != target_role_id
             ]
             if roles_to_remove:
                 try:
@@ -6375,7 +6778,7 @@ async def process_reaction_role_event(payload: discord.RawReactionActionEvent, i
                 except Exception:
                     pass
 
-            if target_role and target_role not in member.roles:
+            if safe_role(target_role) and target_role not in member.roles:
                 try:
                     await member.add_roles(target_role, reason="Exclusive reaction role selected")
                 except Exception:
@@ -6398,14 +6801,13 @@ async def process_reaction_role_event(payload: discord.RawReactionActionEvent, i
                 except Exception:
                     pass
         finally:
-            if len(REACTION_ROLE_LOCKS) > 2000:
-                REACTION_ROLE_LOCKS.clear()
+            pass
 
 
 # -------------------------------------------------------------
 # 14. Admin Control Panel (/panel) & Setup Views
 # -------------------------------------------------------------
-class ValueUrlModal(discord.ui.Modal, title="Set Official Value List URL"):
+class ValueUrlModal(SafeModal, title="Set Official Value List URL"):
     url_input = discord.ui.TextInput(
         label="Value List Website URL",
         style=discord.TextStyle.short,
@@ -6421,12 +6823,12 @@ class ValueUrlModal(discord.ui.Modal, title="Set Official Value List URL"):
 
     async def on_submit(self, interaction: discord.Interaction):
         raw_url = self.url_input.value.strip()
-        if not raw_url.startswith(("http://", "https://")):
+        if not valid_site(raw_url):
             return await interaction.response.send_message(
-                "❌ URL must start with `http://` or `https://`.",
+                "❌ Use an approved HTTPS host.",
                 ephemeral=True,
             )
-        update_guild_settings(self.guild_id, value_list_url=raw_url)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, value_list_url=raw_url)
         await interaction.response.defer(ephemeral=True)
         checked, changed = await sync_value_list_from_website(raw_url)
         await interaction.followup.send(
@@ -6435,7 +6837,7 @@ class ValueUrlModal(discord.ui.Modal, title="Set Official Value List URL"):
         )
 
 
-class ValueSetupView(discord.ui.View):
+class ValueSetupView(SafeView):
     def __init__(self, guild_id: int):
         super().__init__(timeout=180)
         self.guild_id = guild_id
@@ -6447,7 +6849,7 @@ class ValueSetupView(discord.ui.View):
         row=0,
     )
     async def select_val_channel(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        update_guild_settings(self.guild_id, value_channel_id=select.values[0].id)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, value_channel_id=select.values[0].id)
         await interaction.response.edit_message(
             content=f"✅ Value Changes channel set to <#{select.values[0].id}>.",
             view=self,
@@ -6461,7 +6863,7 @@ class ValueSetupView(discord.ui.View):
     )
     async def select_signs_channel(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         ch_id = select.values[0].id
-        update_guild_settings(self.guild_id, signs_channel_id=ch_id)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, signs_channel_id=ch_id)
         await interaction.response.defer(ephemeral=True)
         ch_obj = interaction.guild.get_channel(ch_id) if interaction.guild else None
         scanned_msgs, synced_partners = (0, 0)
@@ -6480,7 +6882,7 @@ class ValueSetupView(discord.ui.View):
         row=2,
     )
     async def select_val_ping(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
-        update_guild_settings(self.guild_id, value_ping_role_id=select.values[0].id)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, value_ping_role_id=select.values[0].id)
         await interaction.response.edit_message(
             content=f"✅ Value Changes ping role set to <@&{select.values[0].id}>.",
             view=self,
@@ -6495,7 +6897,7 @@ class ValueSetupView(discord.ui.View):
     )
     async def select_val_managers(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
         role_ids = [str(r.id) for r in select.values if not r.is_default()]
-        update_guild_settings(self.guild_id, value_manager_role_ids=",".join(role_ids))
+        await asyncio.to_thread(update_guild_settings,self.guild_id, value_manager_role_ids=",".join(role_ids))
         mentions = ", ".join(f"<@&{rid}>" for rid in role_ids) if role_ids else "`Default (Manage Messages)`"
         await interaction.response.edit_message(
             content=f"✅ Allowed Value & Sign Team roles updated: {mentions}",
@@ -6508,7 +6910,7 @@ class ValueSetupView(discord.ui.View):
             return
         s = get_guild_settings(self.guild_id)
         site_url = s["value_list_url"]
-        embed = discord.Embed(
+        embed = SizedEmbed(
             title="💎 Official CMTD Value List, Signs & Trade Hub",
             description=(
                 "Check live unit values, partner sign multipliers, and calculate trades without leaving Discord!\n\n"
@@ -6552,7 +6954,7 @@ class ValueSetupView(discord.ui.View):
         await interaction.response.send_modal(ValueUrlModal(self.guild_id, s["value_list_url"]))
 
 
-class TempVoiceSetupView(discord.ui.View):
+class TempVoiceSetupView(SafeView):
     def __init__(self, guild_id: int):
         super().__init__(timeout=180)
         self.guild_id = guild_id
@@ -6565,7 +6967,7 @@ class TempVoiceSetupView(discord.ui.View):
     )
     async def select_jtc(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         vc_id = select.values[0].id
-        update_guild_settings(self.guild_id, jtc_channel_id=vc_id)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, jtc_channel_id=vc_id)
         await interaction.response.edit_message(
             content=f"✅ Join-to-Create channel set to <#{vc_id}>.",
             view=self,
@@ -6579,7 +6981,7 @@ class TempVoiceSetupView(discord.ui.View):
     )
     async def select_lfg_1(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         ch_id = select.values[0].id
-        update_guild_settings(self.guild_id, lfg_channel_1_id=ch_id)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, lfg_channel_1_id=ch_id)
         await interaction.response.edit_message(
             content=f"✅ LFG Channel #1 set to <#{ch_id}>.",
             view=self,
@@ -6593,7 +6995,7 @@ class TempVoiceSetupView(discord.ui.View):
     )
     async def select_lfg_2(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         ch_id = select.values[0].id
-        update_guild_settings(self.guild_id, lfg_channel_2_id=ch_id)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, lfg_channel_2_id=ch_id)
         await interaction.response.edit_message(
             content=f"✅ LFG Channel #2 set to <#{ch_id}>.",
             view=self,
@@ -6601,7 +7003,7 @@ class TempVoiceSetupView(discord.ui.View):
 
     @discord.ui.button(label="Clear LFG #2", style=discord.ButtonStyle.secondary, emoji="🧹", row=3)
     async def clear_lfg_2(self, interaction: discord.Interaction, button: discord.ui.Button):
-        update_guild_settings(self.guild_id, lfg_channel_2_id=None)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, lfg_channel_2_id=None)
         await interaction.response.edit_message(
             content="🧹 LFG Channel #2 cleared.",
             view=self,
@@ -6609,14 +7011,14 @@ class TempVoiceSetupView(discord.ui.View):
 
     @discord.ui.button(label="Disable Temp Voice", style=discord.ButtonStyle.danger, emoji="🗑️", row=3)
     async def disable_jtc(self, interaction: discord.Interaction, button: discord.ui.Button):
-        update_guild_settings(self.guild_id, jtc_channel_id=None)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, jtc_channel_id=None)
         await interaction.response.edit_message(
             content="⚪ Temporary Voice Rooms disabled.",
             view=self,
         )
 
 
-class AntiScamSetupView(discord.ui.View):
+class AntiScamSetupView(SafeView):
     def __init__(self, guild_id: int):
         super().__init__(timeout=180)
         self.guild_id = guild_id
@@ -6628,7 +7030,7 @@ class AntiScamSetupView(discord.ui.View):
         row=0,
     )
     async def select_log_ch(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        update_guild_settings(self.guild_id, antiscam_log_channel_id=select.values[0].id)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, antiscam_log_channel_id=select.values[0].id)
         await interaction.response.edit_message(
             content=f"✅ Anti-Scam log channel set to <#{select.values[0].id}>.",
             view=self,
@@ -6646,7 +7048,7 @@ class AntiScamSetupView(discord.ui.View):
     )
     async def select_timeout_dur(self, interaction: discord.Interaction, select: discord.ui.Select):
         mins = int(select.values[0])
-        update_guild_settings(self.guild_id, antiscam_timeout_mins=mins)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, antiscam_timeout_mins=mins)
         desc = "Delete only" if mins == 0 else f"{mins} minutes"
         await interaction.response.edit_message(
             content=f"✅ Auto-timeout duration set to **{desc}**.",
@@ -6659,7 +7061,7 @@ class AntiScamSetupView(discord.ui.View):
         row=2,
     )
     async def select_clan_tag_role(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
-        update_guild_settings(self.guild_id, clan_tag_role_id=select.values[0].id)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, clan_tag_role_id=select.values[0].id)
         await interaction.response.edit_message(
             content=f"✅ Server Clan Tag reward role set to <@&{select.values[0].id}>.",
             view=self,
@@ -6669,7 +7071,7 @@ class AntiScamSetupView(discord.ui.View):
     async def toggle_shield_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         s = get_guild_settings(self.guild_id)
         new_state = not s["antiscam_enabled"]
-        update_guild_settings(self.guild_id, antiscam_enabled=new_state)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, antiscam_enabled=new_state)
         state_word = "ENABLED 🟢" if new_state else "DISABLED ⚪"
         await interaction.response.edit_message(
             content=f"🛡️ Anti-Scam Phishing Shield is now **{state_word}**.",
@@ -6685,7 +7087,7 @@ class AntiScamSetupView(discord.ui.View):
                 "❌ Select a **Clan Tag Reward Role** in the dropdown above first!",
                 ephemeral=True,
             )
-        update_guild_settings(self.guild_id, clan_tag_enabled=new_state)
+        await asyncio.to_thread(update_guild_settings,self.guild_id, clan_tag_enabled=new_state)
         state_word = "ENABLED 🟢" if new_state else "DISABLED ⚪"
         await interaction.response.edit_message(
             content=f"🏷️ Server Clan Tag Auto-Role is now **{state_word}**.",
@@ -6693,7 +7095,7 @@ class AntiScamSetupView(discord.ui.View):
         )
 
 
-class LockdownSetupView(discord.ui.View):
+class LockdownSetupView(SafeView):
     def __init__(self, guild_id: int):
         super().__init__(timeout=180)
         self.guild_id = guild_id
@@ -6713,7 +7115,7 @@ class LockdownSetupView(discord.ui.View):
     async def toggle_ignore_select(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         chosen = select.values[0]
         is_cat = chosen.type == discord.ChannelType.category
-        added = toggle_lockdown_whitelist(self.guild_id, chosen.id, "category" if is_cat else "channel")
+        added = await asyncio.to_thread(toggle_lockdown_whitelist,self.guild_id, chosen.id, "category" if is_cat else "channel")
         status = "Added to" if added else "Removed from"
         await interaction.response.edit_message(
             content=f"📋 **{status}** lockdown whitelist: <#{chosen.id}> (`{'Category' if is_cat else 'Channel'}`).",
@@ -6745,7 +7147,7 @@ async def build_panel_embed(guild: discord.Guild) -> discord.Embed:
     if len(mgr_ids) > 4:
         val_mgr_txt += f" (+{len(mgr_ids) - 4})"
 
-    detected_wfl = await resolve_wfl_emojis(guild)
+    detected_wfl = WFL_EMOJI_CACHE.get(guild.id) or [e for e in guild.emojis if e.name.lower() in WFL_EMOJI_NAMES]
     wfl_mode_tag = "Smart Filter" if s.get("wfl_smart_filter", True) else "All Posts"
     if len(detected_wfl) == 3:
         wfl_status = f"{' '.join(str(e) for e in detected_wfl)} (`{wfl_mode_tag}`)"
@@ -6755,14 +7157,14 @@ async def build_panel_embed(guild: discord.Guild) -> discord.Embed:
         wfl_status = f"`Missing: {', '.join(missing)}`"
 
     shield_status = "🟢 **On**" if s["antiscam_enabled"] else "⚪ `Off`"
-    lock_status = "🔴 **LOCKED**" if is_lockdown_active(guild.id) else "🟢 Normal"
+    lock_status = "🔴 **LOCKED**" if await asyncio.to_thread(is_lockdown_active,guild.id) else "🟢 Normal"
     clan_tag_txt = (
         f"🟢 <@&{s['clan_tag_role_id']}>"
         if (s.get("clan_tag_enabled") and s.get("clan_tag_role_id"))
         else "⚪ `Off (Opt-In)`"
     )
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title="⚙️ Server Control Panel",
         description="Configure Starboard, W/F/L reactions, Value & Sign System, Voice 2.0 + LFG, Anti-Scam, Clan Tag Reward & Lockdown.",
         color=0x5865F2,
@@ -6774,11 +7176,11 @@ async def build_panel_embed(guild: discord.Guild) -> discord.Embed:
     embed.add_field(name="🏷️ Ping / 🛡️ Team Roles", value=f"Ping: {val_role}\nTeam: {val_mgr_txt}", inline=True)
     embed.add_field(name="🛡️ Shield & Lockdown", value=f"Anti-Scam: {shield_status}\nLockdown: {lock_status}", inline=True)
     embed.add_field(name="🚀 Booster / 👋 Auto-Role / 🏷️ Clan Tag", value=f"{booster} / {autorole} / {clan_tag_txt}", inline=False)
-    embed.set_footer(text=f"{guild.name} • {guild.member_count:,} members • {len(VALUE_ITEMS_CACHE)} units • {len(SIGN_PARTNERS_CACHE)} sign partners")
+    embed.set_footer(text=f"{guild.name} • {guild.member_count or 0:,} members • {len(VALUE_ITEMS_CACHE)} units • {len(SIGN_PARTNERS_CACHE)} sign partners")
     return embed
 
 
-class ControlPanelView(discord.ui.View):
+class ControlPanelView(SafeView):
     def __init__(self):
         super().__init__(timeout=300)
 
@@ -6789,7 +7191,7 @@ class ControlPanelView(discord.ui.View):
         row=0,
     )
     async def select_ideas(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        update_guild_settings(interaction.guild.id, ideas_channel_id=select.values[0].id)
+        await asyncio.to_thread(update_guild_settings,interaction.guild.id, ideas_channel_id=select.values[0].id)
         await interaction.response.edit_message(embed=await build_panel_embed(interaction.guild), view=self)
 
     @discord.ui.select(
@@ -6799,7 +7201,7 @@ class ControlPanelView(discord.ui.View):
         row=1,
     )
     async def select_showcase(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
-        update_guild_settings(interaction.guild.id, showcase_channel_id=select.values[0].id)
+        await asyncio.to_thread(update_guild_settings,interaction.guild.id, showcase_channel_id=select.values[0].id)
         await interaction.response.edit_message(embed=await build_panel_embed(interaction.guild), view=self)
 
     @discord.ui.select(
@@ -6810,7 +7212,7 @@ class ControlPanelView(discord.ui.View):
     )
     async def select_wfl(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         WFL_EMOJI_CACHE.pop(interaction.guild.id, None)
-        update_guild_settings(interaction.guild.id, wfl_channel_id=select.values[0].id)
+        await asyncio.to_thread(update_guild_settings,interaction.guild.id, wfl_channel_id=select.values[0].id)
         await interaction.response.edit_message(embed=await build_panel_embed(interaction.guild), view=self)
 
     @discord.ui.select(
@@ -6819,7 +7221,7 @@ class ControlPanelView(discord.ui.View):
         row=3,
     )
     async def select_autorole(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
-        update_guild_settings(interaction.guild.id, autorole_id=select.values[0].id)
+        await asyncio.to_thread(update_guild_settings,interaction.guild.id, autorole_id=select.values[0].id)
         await interaction.response.edit_message(embed=await build_panel_embed(interaction.guild), view=self)
 
     @discord.ui.button(label="Value & Signs", style=discord.ButtonStyle.primary, emoji="💎", row=4)
@@ -6881,7 +7283,7 @@ class ControlPanelView(discord.ui.View):
         if not interaction.guild:
             return
         cur = get_guild_settings(interaction.guild.id).get("wfl_smart_filter", True)
-        update_guild_settings(interaction.guild.id, wfl_smart_filter=not cur)
+        await asyncio.to_thread(update_guild_settings,interaction.guild.id, wfl_smart_filter=not cur)
         await interaction.response.edit_message(embed=await build_panel_embed(interaction.guild), view=self)
 
 
@@ -6890,10 +7292,12 @@ class ControlPanelView(discord.ui.View):
 # -------------------------------------------------------------
 @bot.tree.command(name="panel", description="Open the Server Control Panel")
 @app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
 async def panel_cmd(interaction: discord.Interaction):
     if not interaction.guild:
         return
-    await interaction.response.send_message(
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    await interaction.followup.send(
         embed=await build_panel_embed(interaction.guild),
         view=ControlPanelView(),
         ephemeral=True,
@@ -6914,6 +7318,7 @@ async def panel_cmd(interaction: discord.Interaction):
     ]
 )
 @app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
 async def post_cmd(
     interaction: discord.Interaction,
     channel: discord.TextChannel,
@@ -6935,6 +7340,7 @@ async def post_cmd(
 @bot.tree.command(name="edit", description="Edit an existing bot post by Message ID or Link")
 @app_commands.describe(message="Message ID or full Discord message link")
 @app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
 async def edit_cmd(interaction: discord.Interaction, message: str):
     if not interaction.guild or not interaction.channel:
         return
@@ -6947,14 +7353,14 @@ async def edit_cmd(interaction: discord.Interaction, message: str):
         return await interaction.response.send_message("❌ Channel not found.", ephemeral=True)
 
     try:
-        target_msg = await target_ch.fetch_message(msg_id)
+        target_msg = await asyncio.wait_for(target_ch.fetch_message(msg_id),1.7)
     except Exception:
         return await interaction.response.send_message("❌ Message not found.", ephemeral=True)
 
     if not bot.user or target_msg.author.id != bot.user.id:
         return await interaction.response.send_message("❌ I can only edit my own messages.", ephemeral=True)
 
-    data = load_post_data_from_message(target_msg)
+    data = await asyncio.to_thread(load_post_data_from_message,target_msg)
     await interaction.response.send_modal(
         PostComposerModal(
             style_key=data["style"],
@@ -6968,10 +7374,11 @@ async def edit_cmd(interaction: discord.Interaction, message: str):
 @bot.tree.command(name="booster_role", description="Set the role automatically removed when a member stops boosting")
 @app_commands.describe(role="Exclusive Server Booster role")
 @app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
 async def booster_role_cmd(interaction: discord.Interaction, role: discord.Role):
     if not interaction.guild:
         return
-    update_guild_settings(interaction.guild.id, booster_role_id=role.id)
+    await asyncio.to_thread(update_guild_settings,interaction.guild.id, booster_role_id=role.id)
     await interaction.response.send_message(
         f"✅ Booster role set to {role.mention}. It will be removed automatically if a member's boost expires.",
         ephemeral=True,
@@ -7073,7 +7480,7 @@ async def calc_cmd(interaction: discord.Interaction):
 @bot.tree.command(name="value_changes", description="View recent unit value & partner sign changes")
 async def value_changes_cmd(interaction: discord.Interaction):
     site_url = get_guild_settings(interaction.guild.id)["value_list_url"] if interaction.guild else DEFAULT_VALUE_LIST_URL
-    embed = build_recent_value_changes_embed(interaction.guild)
+    embed = await asyncio.to_thread(build_recent_value_changes_embed,interaction.guild)
     view = build_link_view("Open Full Value List", site_url)
     await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
@@ -7092,7 +7499,7 @@ async def alias_add_cmd(interaction: discord.Interaction, unit: str, shortcut: s
             "❌ You need Administrator or one of the Value Team roles configured in `/panel` ➔ `💎 Value & Signs`.",
             ephemeral=True,
         )
-    updated = add_custom_unit_alias(unit, shortcut)
+    updated = await asyncio.to_thread(add_custom_unit_alias,unit, shortcut)
     if not updated:
         return await interaction.response.send_message(
             f"❌ Unit `{unit}` not found or invalid shortcut.",
@@ -7104,7 +7511,7 @@ async def alias_add_cmd(interaction: discord.Interaction, unit: str, shortcut: s
     )
 
 
-class ValueChangelogModal(discord.ui.Modal, title="Publish Value List Changes"):
+class ValueChangelogModal(SafeModal, title="Publish Value List Changes"):
     changes_input = discord.ui.TextInput(
         label="Value Changes (Standard Format)",
         style=discord.TextStyle.paragraph,
@@ -7129,12 +7536,13 @@ class ValueChangelogModal(discord.ui.Modal, title="Publish Value List Changes"):
     )
 
     async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True,thinking=True)
         if not interaction.guild:
             return
         settings = get_guild_settings(interaction.guild.id)
-        parsed = parse_and_apply_value_changelog(self.changes_input.value)
+        parsed = await asyncio.to_thread(parse_and_apply_value_changelog,self.changes_input.value)
         if not parsed:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "❌ Could not parse any unit changes. Make sure each unit block starts with the unit name on its own line.",
                 ephemeral=True,
             )
@@ -7145,7 +7553,7 @@ class ValueChangelogModal(discord.ui.Modal, title="Publish Value List Changes"):
             else interaction.channel
         )
         if not isinstance(target_ch, discord.TextChannel):
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "❌ Target Value Changes channel not found. Configure it in `/panel` ➔ `💎 Value & Signs`.",
                 ephemeral=True,
             )
@@ -7159,7 +7567,7 @@ class ValueChangelogModal(discord.ui.Modal, title="Publish Value List Changes"):
             details = "\n".join(f"> {ln}" for ln in entry["lines"])
             sections.append(f"{icon} **{entry['name']}**\n{details}")
 
-        embed = discord.Embed(
+        embed = SizedEmbed(
             title="📊 Official Value List Changes",
             description="\n\n".join(sections)[:4000],
             color=0xF1C40F,
@@ -7186,8 +7594,8 @@ class ValueChangelogModal(discord.ui.Modal, title="Publish Value List Changes"):
             allowed_mentions=allowed,
         )
         updated_names = ", ".join(e["name"] for e in parsed)
-        await interaction.response.send_message(
-            f"✅ Published value changes in {target_ch.mention} and updated **{len(parsed)}** unit(s) (`{updated_names}`)! [Jump to Post]({sent.jump_url})",
+        await interaction.followup.send(
+            f"✅ Published value changes in {target_ch.mention} and updated **{len(parsed)}** unit(s) (`{updated_names[:1200]}`)! [Jump to Post]({sent.jump_url})",
             ephemeral=True,
         )
 
@@ -7204,7 +7612,7 @@ async def value_post_cmd(interaction: discord.Interaction):
     await interaction.response.send_modal(ValueChangelogModal())
 
 
-class SignChangelogModal(discord.ui.Modal, title="Publish Sign Value Changes"):
+class SignChangelogModal(SafeModal, title="Publish Sign Value Changes"):
     signs_input = discord.ui.TextInput(
         label="Sign Changes (Standard Format)",
         style=discord.TextStyle.paragraph,
@@ -7225,13 +7633,14 @@ class SignChangelogModal(discord.ui.Modal, title="Publish Sign Value Changes"):
         if not interaction.guild:
             return
         settings = get_guild_settings(interaction.guild.id)
-        parsed = parse_and_apply_sign_changelog(
+        await interaction.response.defer(ephemeral=True,thinking=True)
+        parsed = await asyncio.to_thread(parse_and_apply_sign_changelog,
             self.signs_input.value,
             guild=interaction.guild,
             source="sign-changelog",
         )
         if not parsed:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "❌ Could not parse any sign changes. Format example:\n`@Whatenix\nUsername: Whatenix\nSign Value: +10% -> 25%`",
                 ephemeral=True,
             )
@@ -7242,7 +7651,7 @@ class SignChangelogModal(discord.ui.Modal, title="Publish Sign Value Changes"):
             else interaction.channel
         )
         if not isinstance(target_ch, discord.TextChannel):
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "❌ Target Signs channel not found. Configure it in `/panel` ➔ `💎 Value & Signs`.",
                 ephemeral=True,
             )
@@ -7253,7 +7662,7 @@ class SignChangelogModal(discord.ui.Modal, title="Publish Sign Value Changes"):
             r_line = f"\n> **Username:** `{entry['roblox']}`" if entry.get("roblox") else ""
             sections.append(f"{icon} **{entry['name']}**{r_line}\n> {entry['line']}")
 
-        embed = discord.Embed(
+        embed = SizedEmbed(
             title="✍️ Official Partner Sign Value Update",
             description="\n\n".join(sections)[:4000],
             color=0x9B59B6,
@@ -7280,8 +7689,8 @@ class SignChangelogModal(discord.ui.Modal, title="Publish Sign Value Changes"):
             allowed_mentions=allowed,
         )
         names_str = ", ".join(e["name"] for e in parsed)
-        await interaction.response.send_message(
-            f"✅ Published sign changes in {target_ch.mention} and updated **{len(parsed)}** partner(s) (`{names_str}`)! [Jump to Post]({sent.jump_url})",
+        await interaction.followup.send(
+            f"✅ Published sign changes in {target_ch.mention} and updated **{len(parsed)}** partner(s) (`{names_str[:1200]}`)! [Jump to Post]({sent.jump_url})",
             ephemeral=True,
         )
 
@@ -7309,7 +7718,7 @@ async def value_unit_delete_cmd(interaction: discord.Interaction, unit: str):
             "❌ You need Administrator or one of the Value Team roles configured in `/panel` ➔ `💎 Value & Signs`.",
             ephemeral=True,
         )
-    removed = delete_value_item(unit)
+    removed = await asyncio.to_thread(delete_value_item,unit)
     if not removed:
         return await interaction.response.send_message(
             f"❌ Unit `{unit}` was not found in the value database.",
@@ -7332,7 +7741,7 @@ async def sign_delete_cmd(interaction: discord.Interaction, partner: str):
             "❌ You need Administrator or one of the Value Team roles configured in `/panel` ➔ `💎 Value & Signs`.",
             ephemeral=True,
         )
-    removed = delete_sign_partner(partner)
+    removed = await asyncio.to_thread(delete_sign_partner,partner)
     if not removed:
         return await interaction.response.send_message(
             f"❌ Sign partner `{partner}` was not found.",
@@ -7347,6 +7756,7 @@ async def sign_delete_cmd(interaction: discord.Interaction, partner: str):
 @bot.tree.command(name="post_image", description="Replace the banner image on a bot post using an uploaded file")
 @app_commands.describe(message="Message ID or full Discord message link", image="New image from your gallery")
 @app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
 async def post_image_cmd(interaction: discord.Interaction, message: str, image: discord.Attachment):
     if not interaction.guild or not interaction.channel:
         return
@@ -7358,15 +7768,16 @@ async def post_image_cmd(interaction: discord.Interaction, message: str, image: 
     if not isinstance(target_ch, discord.TextChannel):
         return await interaction.response.send_message("❌ Channel not found.", ephemeral=True)
 
+    await interaction.response.defer(ephemeral=True,thinking=True)
     try:
-        target_msg = await target_ch.fetch_message(msg_id)
+        target_msg = await asyncio.wait_for(target_ch.fetch_message(msg_id),1.7)
     except Exception:
-        return await interaction.response.send_message("❌ Message not found.", ephemeral=True)
+        return await interaction.followup.send("❌ Message not found.", ephemeral=True)
 
     if not bot.user or target_msg.author.id != bot.user.id:
-        return await interaction.response.send_message("❌ I can only edit my own messages.", ephemeral=True)
+        return await interaction.followup.send("❌ I can only edit my own messages.", ephemeral=True)
 
-    data = load_post_data_from_message(target_msg)
+    data = await asyncio.to_thread(load_post_data_from_message,target_msg)
     data["image_url"] = image.url
     embed = build_post_embed(
         guild=interaction.guild,
@@ -7378,7 +7789,7 @@ async def post_image_cmd(interaction: discord.Interaction, message: str, image: 
     )
     view = build_link_view(data["button_label"], data["button_url"])
     await target_msg.edit(embed=embed, view=view)
-    save_custom_post(
+    await asyncio.to_thread(save_custom_post,
         target_msg.id,
         target_ch.id,
         interaction.guild.id,
@@ -7390,7 +7801,7 @@ async def post_image_cmd(interaction: discord.Interaction, message: str, image: 
         data["button_label"],
         data["button_url"],
     )
-    await interaction.response.send_message(f"✅ Post image updated! [Jump to Post]({target_msg.jump_url})", ephemeral=True)
+    await interaction.followup.send(f"✅ Post image updated! [Jump to Post]({target_msg.jump_url})", ephemeral=True)
 
 
 @bot.tree.command(name="poll", description="Create an interactive community poll with live progress bars")
@@ -7401,6 +7812,7 @@ async def post_image_cmd(interaction: discord.Interaction, message: str, image: 
     image="Optional banner image for the poll",
 )
 @app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
 async def poll_cmd(
     interaction: discord.Interaction,
     channel: Optional[discord.TextChannel] = None,
@@ -7429,6 +7841,7 @@ async def poll_cmd(
     remind_before="Minutes before start to ping the role (default: 10)",
 )
 @app_commands.default_permissions(manage_events=True)
+@app_commands.checks.has_permissions(manage_events=True)
 async def event_cmd(
     interaction: discord.Interaction,
     channel: discord.TextChannel,
@@ -7436,6 +7849,7 @@ async def event_cmd(
     image: Optional[discord.Attachment] = None,
     remind_before: app_commands.Range[int, 1, 120] = 10,
 ):
+    require(safe_role(role,interaction.user),"Choose a non-privileged role below your role and the bot.")
     await interaction.response.send_modal(
         EventComposerModal(
             target_channel=channel,
@@ -7449,6 +7863,7 @@ async def event_cmd(
 @bot.tree.command(name="event_image", description="Update the banner image of an existing event")
 @app_commands.describe(message="Event Message ID or Link", image="New event image from gallery")
 @app_commands.default_permissions(manage_events=True)
+@app_commands.checks.has_permissions(manage_events=True)
 async def event_image_cmd(interaction: discord.Interaction, message: str, image: discord.Attachment):
     if not interaction.guild or not interaction.channel:
         return
@@ -7456,19 +7871,24 @@ async def event_image_cmd(interaction: discord.Interaction, message: str, image:
     if not ch_id or not msg_id:
         return await interaction.response.send_message("❌ Invalid Message ID or Link.", ephemeral=True)
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT title, subtitle, description, start_ts, started FROM scheduled_events WHERE message_id = ?",
-            (msg_id,),
-        )
-        ev = c.fetchone()
-        if not ev:
-            return await interaction.response.send_message("❌ Event not found in database.", ephemeral=True)
-        c.execute("SELECT COUNT(*) FROM event_followers WHERE message_id = ?", (msg_id,))
-        f_count = c.fetchone()[0]
-        c.execute("UPDATE scheduled_events SET image_url = ? WHERE message_id = ?", (image.url, msg_id))
-        conn.commit()
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    def change_image_db():
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute(
+                "SELECT title, subtitle, description, start_ts, started FROM scheduled_events WHERE message_id = ? AND guild_id = ? AND channel_id = ?",
+                (msg_id,interaction.guild.id,ch_id),
+            )
+            ev = c.fetchone()
+            if not ev:
+                raise RoomError("❌ Event not found in database.")
+            c.execute("SELECT COUNT(*) FROM event_followers WHERE message_id = ?", (msg_id,))
+            f_count = c.fetchone()[0]
+            c.execute("UPDATE scheduled_events SET image_url = ? WHERE message_id = ?", (image.url, msg_id))
+            conn.commit()
+        return ev,f_count
+    ev,f_count = await asyncio.to_thread(change_image_db)
+
 
     ch = interaction.guild.get_channel(ch_id)
     if isinstance(ch, discord.TextChannel):
@@ -7485,7 +7905,7 @@ async def event_image_cmd(interaction: discord.Interaction, message: str, image:
         )
         await msg_obj.edit(embed=embed)
 
-    await interaction.response.send_message("✅ Event banner image updated!", ephemeral=True)
+    await interaction.followup.send("✅ Event banner image updated!", ephemeral=True)
 
 
 @bot.tree.command(name="reaction_roles", description="Open the visual builder to create an exclusive reaction-role post (no IDs needed!)")
@@ -7496,6 +7916,7 @@ async def event_image_cmd(interaction: discord.Interaction, message: str, image:
     image="Optional banner image for the post",
 )
 @app_commands.default_permissions(manage_roles=True)
+@app_commands.checks.has_permissions(manage_roles=True)
 async def reaction_roles_cmd(
     interaction: discord.Interaction,
     channel: discord.TextChannel,
@@ -7532,6 +7953,7 @@ async def reaction_roles_cmd(
     note="Optional short description next to the role",
 )
 @app_commands.default_permissions(manage_roles=True)
+@app_commands.checks.has_permissions(manage_roles=True)
 async def reaction_role_add_cmd(
     interaction: discord.Interaction,
     message: str,
@@ -7545,45 +7967,44 @@ async def reaction_role_add_cmd(
     if not ch_id or not msg_id:
         return await interaction.response.send_message("❌ Invalid Message ID or Link.", ephemeral=True)
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT title, description, image_url, color, required_role_ids FROM reaction_role_panels WHERE message_id = ?",
-            (msg_id,),
-        )
-        panel = c.fetchone()
-        if not panel:
-            return await interaction.response.send_message(
-                "❌ That message is not a reaction-role post created with `/reaction_roles`.",
-                ephemeral=True,
+    emoji_obj = resolve_emoji_from_raw(interaction.guild, emoji)
+    require(emoji_obj,"Invalid emoji.")
+    require(safe_role(role,interaction.user),"Choose an assignable non-privileged role.")
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    def panel_data():
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            c = conn.cursor()
+            c.execute(
+                "SELECT title, description, image_url, color, required_role_ids FROM reaction_role_panels WHERE message_id = ? AND guild_id = ? AND channel_id = ?",
+                (msg_id,interaction.guild.id,ch_id),
             )
-
-        emoji_obj = resolve_emoji_from_raw(interaction.guild, emoji)
-        if not emoji_obj:
-            return await interaction.response.send_message("❌ Could not recognize that emoji.", ephemeral=True)
-        if interaction.guild.me and interaction.guild.me.top_role <= role:
-            return await interaction.response.send_message(
-                f"❌ Bot's highest role must be above **{role.name}**.",
-                ephemeral=True,
+            panel = c.fetchone()
+            require(panel,"Panel not found in this channel.")
+            e_key = normalize_reaction_emoji_key(emoji_obj)
+            e_raw = str(emoji_obj)
+            require(len(note)<=100 and len(e_raw)<=100,"Shorten the reaction label.")
+            require(c.execute("SELECT COUNT(*) FROM reaction_role_items WHERE message_id=? AND emoji_key<>?",
+                              (msg_id,e_key)).fetchone()[0]<20,"Maximum 20 reactions.")
+            c.execute(
+                """
+                INSERT OR REPLACE INTO reaction_role_items (message_id, emoji_key, emoji_raw, role_id, label)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (msg_id, e_key, e_raw, role.id, note.strip()),
             )
+            c.execute(
+                "SELECT emoji_key, emoji_raw, role_id, label FROM reaction_role_items WHERE message_id = ?",
+                (msg_id,),
+            )
+            all_items = c.fetchall()
+            conn.commit()
+        return panel,all_items
+    panel,all_items = await asyncio.to_thread(panel_data)
 
-        e_key = normalize_reaction_emoji_key(emoji_obj)
-        e_raw = str(emoji_obj)
-        c.execute(
-            """
-            INSERT OR REPLACE INTO reaction_role_items (message_id, emoji_key, emoji_raw, role_id, label)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (msg_id, e_key, e_raw, role.id, note.strip()),
-        )
-        c.execute(
-            "SELECT emoji_key, emoji_raw, role_id, label FROM reaction_role_items WHERE message_id = ?",
-            (msg_id,),
-        )
-        all_items = c.fetchall()
-        conn.commit()
 
     req_ids = [int(x) for x in (panel[4] or "").split(",") if x.strip().isdigit()]
+
     target_ch = interaction.guild.get_channel(ch_id)
     if isinstance(target_ch, discord.TextChannel):
         try:
@@ -7600,15 +8021,15 @@ async def reaction_role_add_cmd(
             await msg_obj.edit(embed=embed)
             await msg_obj.add_reaction(emoji_obj)
         except Exception as e:
-            return await interaction.response.send_message(f"⚠️ Saved in DB, but failed to update message/reaction: `{e}`", ephemeral=True)
+            return await interaction.followup.send(f"⚠️ Saved in DB, but failed to update message/reaction: `{type(e).__name__}`", ephemeral=True)
 
-    await interaction.response.send_message(
-        f"✅ Bound {e_raw} ➔ {role.mention} on the reaction-role post!",
+    await interaction.followup.send(
+        f"✅ Bound {emoji_obj} ➔ {role.mention} on the reaction-role post!",
         ephemeral=True,
     )
 
 
-class ReactionRoleRequiredView(discord.ui.View):
+class ReactionRoleRequiredView(SafeView):
     def __init__(self, message_id: int, channel_id: int, guild: discord.Guild, panel_tuple: tuple, all_items: list):
         super().__init__(timeout=120)
         self.message_id = message_id
@@ -7627,12 +8048,16 @@ class ReactionRoleRequiredView(discord.ui.View):
     async def select_req_roles(self, interaction: discord.Interaction, select: discord.ui.RoleSelect):
         req_ids = [r.id for r in select.values if not r.is_default()]
         packed = ",".join(str(rid) for rid in req_ids)
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE reaction_role_panels SET required_role_ids = ? WHERE message_id = ?",
-                (packed, self.message_id),
-            )
-            conn.commit()
+        await interaction.response.defer()
+        def require_roles_db():
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE reaction_role_panels SET required_role_ids = ? WHERE message_id = ?",
+                    (packed, self.message_id),
+                )
+                conn.commit()
+        await asyncio.to_thread(require_roles_db)
+
 
         target_ch = self.guild.get_channel(self.channel_id)
         if isinstance(target_ch, discord.TextChannel):
@@ -7652,19 +8077,23 @@ class ReactionRoleRequiredView(discord.ui.View):
                 pass
 
         mentions = ", ".join(f"<@&{rid}>" for rid in req_ids) if req_ids else "`None`"
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             content=f"✅ Updated required roles (any 1 needed): {mentions}",
             view=None,
         )
 
     @discord.ui.button(label="Clear Requirement (Allow Everyone)", style=discord.ButtonStyle.secondary, emoji="🔓", row=1)
     async def clear_req_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE reaction_role_panels SET required_role_ids = '' WHERE message_id = ?",
-                (self.message_id,),
-            )
-            conn.commit()
+        await interaction.response.defer()
+        def clear_roles_db():
+            with get_db() as conn:
+                conn.execute(
+                    "UPDATE reaction_role_panels SET required_role_ids = '' WHERE message_id = ?",
+                    (self.message_id,),
+                )
+                conn.commit()
+        await asyncio.to_thread(clear_roles_db)
+
 
         target_ch = self.guild.get_channel(self.channel_id)
         if isinstance(target_ch, discord.TextChannel):
@@ -7683,7 +8112,7 @@ class ReactionRoleRequiredView(discord.ui.View):
             except Exception:
                 pass
 
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             content="🔓 Required role restriction cleared — anyone can now claim roles from this post.",
             view=None,
         )
@@ -7692,6 +8121,7 @@ class ReactionRoleRequiredView(discord.ui.View):
 @bot.tree.command(name="reaction_role_require", description="Set or clear required roles (at least 1 needed) for a reaction-role post")
 @app_commands.describe(message="Message ID or link of the reaction-role post")
 @app_commands.default_permissions(manage_roles=True)
+@app_commands.checks.has_permissions(manage_roles=True)
 async def reaction_role_require_cmd(interaction: discord.Interaction, message: str):
     if not interaction.guild or not interaction.channel:
         return
@@ -7699,27 +8129,29 @@ async def reaction_role_require_cmd(interaction: discord.Interaction, message: s
     if not ch_id or not msg_id:
         return await interaction.response.send_message("❌ Invalid Message ID or Link.", ephemeral=True)
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT title, description, image_url, color, required_role_ids FROM reaction_role_panels WHERE message_id = ?",
-            (msg_id,),
-        )
-        panel = c.fetchone()
-        if not panel:
-            return await interaction.response.send_message(
-                "❌ That message is not a reaction-role post created with `/reaction_roles`.",
-                ephemeral=True,
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    def panel_data():
+        with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            c = conn.cursor()
+            c.execute(
+                "SELECT title, description, image_url, color, required_role_ids FROM reaction_role_panels WHERE message_id = ? AND guild_id = ? AND channel_id = ?",
+                (msg_id,interaction.guild.id,ch_id),
             )
-        c.execute(
-            "SELECT emoji_key, emoji_raw, role_id, label FROM reaction_role_items WHERE message_id = ?",
-            (msg_id,),
-        )
-        all_items = c.fetchall()
+            panel = c.fetchone()
+            require(panel,"Panel not found in this channel.")
+            c.execute(
+                "SELECT emoji_key, emoji_raw, role_id, label FROM reaction_role_items WHERE message_id = ?",
+                (msg_id,),
+            )
+            all_items = c.fetchall()
+        return panel,all_items
+    panel,all_items = await asyncio.to_thread(panel_data)
+
 
     cur_ids = [int(x) for x in (panel[4] or "").split(",") if x.strip().isdigit()]
     cur_txt = ", ".join(f"<@&{rid}>" for rid in cur_ids) if cur_ids else "`None (Everyone allowed)`"
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"🔒 **Configure Required Roles** (member needs **at least one** of the selected roles to react):\n"
         f"**Current:** {cur_txt}",
         view=ReactionRoleRequiredView(msg_id, ch_id, interaction.guild, panel, all_items),
@@ -7733,17 +8165,21 @@ async def stats_cmd(interaction: discord.Interaction):
     hours, rem = divmod(uptime_sec, 3600)
     minutes, seconds = divmod(rem, 60)
 
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute("SELECT COUNT(*) FROM starboard_entries")
-        total_ideas = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM polls WHERE is_closed = 0")
-        active_polls = c.fetchone()[0]
-        c.execute("SELECT COUNT(*) FROM lfg_posts")
-        active_lfgs = c.fetchone()[0]
+    def counts_db():
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute("SELECT COUNT(*) FROM starboard_entries")
+            total_ideas = c.fetchone()[0]
+            c.execute("SELECT COUNT(*) FROM polls WHERE is_closed = 0")
+            active_polls = c.fetchone()[0]
+            c.execute("SELECT COUNT(*) FROM lfg_posts")
+            active_lfgs = c.fetchone()[0]
+        return active_lfgs,active_polls,total_ideas
+    active_lfgs,active_polls,total_ideas = await asyncio.to_thread(counts_db)
 
-    embed = discord.Embed(title="📈 Bot Performance & Metrics", color=0x2ECC71)
-    embed.add_field(name="🏓 Latency", value=f"`{round(bot.latency * 1000)} ms`", inline=True)
+
+    embed = SizedEmbed(title="📈 Bot Performance & Metrics", color=0x2ECC71)
+    embed.add_field(name="🏓 Latency", value=f"`{round(bot.latency * 1000) if math.isfinite(bot.latency) else 0} ms`", inline=True)
     embed.add_field(name="⏱️ Uptime", value=f"`{hours}h {minutes}m {seconds}s`", inline=True)
     embed.add_field(name="💎 Units / ✍️ Signs", value=f"`{len(VALUE_ITEMS_CACHE)}` / `{len(SIGN_PARTNERS_CACHE)}`", inline=True)
     embed.add_field(name="🔊 Temp Voices / 📣 LFG", value=f"`{len(TEMP_VOICE_CACHE)}` / `{active_lfgs}`", inline=True)
@@ -7791,9 +8227,9 @@ async def ctx_check_trade_value(interaction: discord.Interaction, message: disco
             lines.append(f"• **{qty_prefix}{unit['name']}**{sign_badge} — {val_part}")
         lines.append(f"\n**Combined Value:** `{format_trade_side_total(give_side)}`")
 
-        embed = discord.Embed(
+        embed = SizedEmbed(
             title="💎 Message Items Value Breakdown",
-            description="\n".join(lines),
+            description="\n".join(lines)[:4096],
             color=0x3498DB,
             timestamp=datetime.now(timezone.utc),
         )
@@ -7827,22 +8263,20 @@ async def ctx_invite_to_voice(interaction: discord.Interaction, member: discord.
             ephemeral=True,
         )
 
-    try:
-        await target_vc.set_permissions(
-            member,
-            connect=True,
-            view_channel=True,
-            reason=f"Invited to private voice by {interaction.user}",
-        )
-    except Exception as e:
-        return await interaction.response.send_message(f"❌ Could not grant room access: `{e}`", ephemeral=True)
+    await interaction.response.defer(ephemeral=True,thinking=True)
+    async with vc_lock(target_vc.id):
+        vc,r = room_for(interaction,target_vc.id)
+        authorize(interaction,vc,r,"Permit")
+        await change(interaction,vc,r,"Permit",member)
+        queue_refresh(vc.id)
+    join_view = build_lfg_join_view(interaction.guild.id,target_vc.id)
 
-    touch_temp_voice_activity(target_vc.id)
+
     join_view = build_lfg_join_view(interaction.guild.id, target_vc.id)
 
     dm_sent = False
     try:
-        dm_embed = discord.Embed(
+        dm_embed = SizedEmbed(
             title="🔊 Private Voice Room Invite",
             description=(
                 f"**{interaction.user.display_name}** invited you to join their private voice room in **{interaction.guild.name}**!\n"
@@ -7856,12 +8290,12 @@ async def ctx_invite_to_voice(interaction: discord.Interaction, member: discord.
         pass
 
     if dm_sent:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ Granted {member.mention} access to {target_vc.mention} and sent them a direct invite button!",
             ephemeral=True,
         )
     else:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ Granted {member.mention} access to {target_vc.mention}! *(Their DMs are closed — they can click below or join directly from the voice list)*",
             view=join_view,
             ephemeral=True,
@@ -7870,12 +8304,13 @@ async def ctx_invite_to_voice(interaction: discord.Interaction, member: discord.
 
 @bot.tree.context_menu(name="✏️ Edit Bot Post")
 @app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
 async def ctx_edit_post(interaction: discord.Interaction, message: discord.Message):
     if not bot.user or message.author.id != bot.user.id:
         return await interaction.response.send_message("❌ Select a message sent by this bot.", ephemeral=True)
     if not isinstance(message.channel, discord.TextChannel):
         return
-    data = load_post_data_from_message(message)
+    data = await asyncio.to_thread(load_post_data_from_message,message)
     await interaction.response.send_modal(
         PostComposerModal(
             style_key=data["style"],
@@ -7888,10 +8323,11 @@ async def ctx_edit_post(interaction: discord.Interaction, message: discord.Messa
 
 @bot.tree.context_menu(name="🎨 Change Post Style")
 @app_commands.default_permissions(manage_messages=True)
+@app_commands.checks.has_permissions(manage_messages=True)
 async def ctx_style_post(interaction: discord.Interaction, message: discord.Message):
     if not bot.user or message.author.id != bot.user.id:
         return await interaction.response.send_message("❌ Select a message sent by this bot.", ephemeral=True)
-    data = load_post_data_from_message(message)
+    data = await asyncio.to_thread(load_post_data_from_message,message)
     await interaction.response.send_message(
         "🎨 Choose a new style, pin, or delete this post:",
         view=StyleSwitcherView(message, data),
@@ -7901,16 +8337,22 @@ async def ctx_style_post(interaction: discord.Interaction, message: discord.Mess
 
 @bot.tree.context_menu(name="📅 Edit Event")
 @app_commands.default_permissions(manage_events=True)
+@app_commands.checks.has_permissions(manage_events=True)
 async def ctx_edit_event(interaction: discord.Interaction, message: discord.Message):
     if not interaction.guild or not isinstance(message.channel, discord.TextChannel):
         return
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT role_id, title, subtitle, description, image_url, start_ts, remind_minutes FROM scheduled_events WHERE message_id = ?",
-            (message.id,),
-        )
-        ev = c.fetchone()
+    def read_event_db():
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute(
+                "SELECT role_id, title, subtitle, description, image_url, start_ts, remind_minutes FROM scheduled_events WHERE message_id = ?",
+                (message.id,),
+            )
+            ev = c.fetchone()
+        return ev
+    ev = await asyncio.to_thread(read_event_db)
+
+
     if not ev:
         return await interaction.response.send_message("❌ This message is not a scheduled event.", ephemeral=True)
 
@@ -8030,11 +8472,11 @@ def build_guild_detailed_settings_embed(guild: discord.Guild, invite_url: str) -
     owner_txt = f"{guild.owner} (`{guild.owner_id}`)" if guild.owner else f"`{guild.owner_id}`"
     created_ts = int(guild.created_at.timestamp())
 
-    embed = discord.Embed(
+    embed = SizedEmbed(
         title=f"🖥️ Server Details: {guild.name}",
         description=(
             f"**Server ID:** `{guild.id}`\n"
-            f"**Members:** `{guild.member_count:,}`\n"
+            f"**Members:** `{guild.member_count or 0:,}`\n"
             f"**Owner:** {owner_txt}\n"
             f"**Created:** <t:{created_ts}:D>\n"
             f"**Invite Link:** {invite_url}"
@@ -8094,7 +8536,10 @@ def build_guild_detailed_settings_embed(guild: discord.Guild, invite_url: str) -
     return embed
 
 
-class ServerLeaveConfirmView(discord.ui.View):
+class ServerLeaveConfirmView(SafeView):
+    async def interaction_check(self,i):
+        return i.user.id==BOT_OWNER_ID
+
     def __init__(self, target_guild: discord.Guild):
         super().__init__(timeout=60)
         self.target_guild = target_guild
@@ -8103,18 +8548,19 @@ class ServerLeaveConfirmView(discord.ui.View):
     async def confirm_leave(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != BOT_OWNER_ID:
             return
+        await interaction.response.defer()
         g_name = self.target_guild.name
         g_id = self.target_guild.id
         try:
             await self.target_guild.leave()
-            await interaction.response.edit_message(
+            await interaction.edit_original_response(
                 content=f"🚪 Bot successfully left **{g_name}** (`{g_id}`).",
                 embed=None,
                 view=None,
             )
         except Exception as e:
-            await interaction.response.edit_message(
-                content=f"❌ Failed to leave **{g_name}**: `{e}`",
+            await interaction.edit_original_response(
+                content=f"❌ Failed to leave **{g_name}**: `{type(e).__name__}`",
                 view=None,
             )
 
@@ -8125,7 +8571,7 @@ class ServerLeaveConfirmView(discord.ui.View):
         await interaction.response.edit_message(content="✅ Cancelled.", embed=None, view=None)
 
 
-class ServerInspectorView(discord.ui.View):
+class ServerInspectorView(SafeView):
     def __init__(self, guilds_sorted: List[discord.Guild], summary_embeds: List[discord.Embed]):
         super().__init__(timeout=300)
         self.summary_embeds = summary_embeds
@@ -8134,7 +8580,7 @@ class ServerInspectorView(discord.ui.View):
         if guilds_sorted:
             options = [
                 discord.SelectOption(
-                    label=f"{g.name[:70]} ({g.member_count:,} уч.)",
+                    label=f"{g.name[:70]} ({g.member_count or 0:,} уч.)",
                     value=str(g.id),
                     description=f"ID: {g.id}",
                 )
@@ -8160,7 +8606,7 @@ class ServerInspectorView(discord.ui.View):
 
         await interaction.response.defer(ephemeral=True)
         inv_url = await get_guild_invite_url(target_guild)
-        detail_embed = build_guild_detailed_settings_embed(target_guild, inv_url)
+        detail_embed = await asyncio.to_thread(build_guild_detailed_settings_embed,target_guild, inv_url)
         await interaction.followup.send(
             embed=detail_embed,
             view=ServerLeaveConfirmView(target_guild),
@@ -8170,11 +8616,12 @@ class ServerInspectorView(discord.ui.View):
     @discord.ui.button(label="Send Report to DMs", style=discord.ButtonStyle.primary, emoji="📩", row=1)
     async def send_dm_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         try:
+            await interaction.response.defer(ephemeral=True,thinking=True)
             for emb in self.summary_embeds:
                 await interaction.user.send(embed=emb)
-            await interaction.response.send_message("📩 Full server report sent to your DMs!", ephemeral=True)
+            await interaction.followup.send("📩 Full server report sent to your DMs!", ephemeral=True)
         except Exception as e:
-            await interaction.response.send_message(f"❌ Could not send DM (enable DMs from server members): `{e}`", ephemeral=True)
+            await interaction.followup.send(f"❌ Could not send DM (enable DMs from server members): `{type(e).__name__}`", ephemeral=True)
 
 
 @bot.command(name="servers")
@@ -8191,11 +8638,11 @@ async def owner_servers_cmd(ctx: commands.Context):
 
     for idx, g in enumerate(guilds_sorted, start=1):
         inv_url = await get_guild_invite_url(g)
-        modules = summarize_guild_active_modules(g)
+        modules = await asyncio.to_thread(summarize_guild_active_modules,g)
         mod_str = ", ".join(modules) if modules else "`No modules configured`"
         entries.append(
             f"**{idx}. {g.name}** (`{g.id}`)\n"
-            f"> 👥 **Members:** `{g.member_count:,}` | 👑 **Owner:** `{g.owner_id}`\n"
+            f"> 👥 **Members:** `{g.member_count or 0:,}` | 👑 **Owner:** `{g.owner_id}`\n"
             f"> 🔗 **Invite:** {inv_url}\n"
             f"> ⚙️ **Settings:** {mod_str}"
         )
@@ -8206,7 +8653,7 @@ async def owner_servers_cmd(ctx: commands.Context):
 
     for entry in entries:
         if cur_len + len(entry) + 2 > 3800 and chunk:
-            emb = discord.Embed(
+            emb = SizedEmbed(
                 title=f"🌐 Connected Servers ({len(guilds_sorted)} total • {total_members:,} members)",
                 description="\n\n".join(chunk),
                 color=0x2ECC71,
@@ -8219,7 +8666,7 @@ async def owner_servers_cmd(ctx: commands.Context):
         cur_len += len(entry) + 2
 
     if chunk:
-        emb = discord.Embed(
+        emb = SizedEmbed(
             title=f"🌐 Connected Servers ({len(guilds_sorted)} total • {total_members:,} members)",
             description="\n\n".join(chunk),
             color=0x2ECC71,
@@ -8228,9 +8675,9 @@ async def owner_servers_cmd(ctx: commands.Context):
         embeds.append(emb)
 
     view = ServerInspectorView(guilds_sorted, embeds)
-    await ctx.send(embed=embeds[0], view=view)
+    await ctx.author.send(embed=embeds[0], view=view)
     for extra_emb in embeds[1:]:
-        await ctx.send(embed=extra_emb)
+        await ctx.author.send(embed=extra_emb)
 
 
 # -------------------------------------------------------------
@@ -8249,14 +8696,11 @@ def compute_command_tree_signature() -> str:
 
 
 async def sync_commands_instant_to_guilds(target_guild: Optional[discord.Guild] = None) -> int:
-    if bot.user:
-        try:
-            await bot.http.bulk_upsert_global_commands(bot.user.id, [])
-        except Exception:
-            pass
+
 
     guilds = [target_guild] if target_guild else list(bot.guilds)
     synced_total = 0
+    failed = False
     for g in guilds:
         try:
             bot.tree.copy_global_to(guild=g)
@@ -8264,25 +8708,30 @@ async def sync_commands_instant_to_guilds(target_guild: Optional[discord.Guild] 
             synced_total = max(synced_total, len(synced))
             await asyncio.sleep(0.25)
         except Exception as e:
-            print(f"[CommandSync] Failed for guild {g.id}: {e}")
-    return synced_total
+            failed = True
+            print(f"[CommandSync] Failed for guild {g.id}: {type(e).__name__}")
+    return 0 if failed else synced_total
 
 
 @bot.event
 async def on_ready():
+    if getattr(bot,"initial_sync_started",False):
+        return
+    bot.initial_sync_started = True
     print(f"[Online] Logged in as {bot.user} (ID: {bot.user.id}) | Guilds: {len(bot.guilds)}")
     for g in sorted(bot.guilds, key=lambda x: x.member_count or 0, reverse=True):
-        print(f"  -> [Guild] {g.name} (ID: {g.id}) | Members: {g.member_count:,}")
+        print(f"  -> [Guild] {g.name} (ID: {g.id}) | Members: {g.member_count or 0:,}")
 
     current_sig = compute_command_tree_signature()
-    saved_sig = get_bot_meta("command_tree_sig")
+    saved_sig = await asyncio.to_thread(get_bot_meta,"command_tree_sig")
     if current_sig != saved_sig and bot.guilds:
         count = await sync_commands_instant_to_guilds()
-        set_bot_meta("command_tree_sig", current_sig)
+        if count:
+            await asyncio.to_thread(set_bot_meta,"command_tree_sig", current_sig)
         print(f"[CommandSync] Auto-synced {count} instant guild commands!")
 
     for guild in bot.guilds:
-        s = get_guild_settings(guild.id)
+        s = await asyncio.to_thread(get_guild_settings,guild.id)
         if s.get("wfl_channel_id"):
             await resolve_wfl_emojis(guild)
         if s.get("signs_channel_id"):
@@ -8290,7 +8739,7 @@ async def on_ready():
             if isinstance(signs_ch, discord.TextChannel):
                 scanned_msgs, synced_signs = await scan_signs_channel_history(signs_ch)
                 print(
-                    f"[SignsSync] Scanned full history of #{signs_ch.name}: "
+                    f"[SignsSync] Scanned new history of #{signs_ch.name}: "
                     f"{scanned_msgs} messages, {synced_signs} partner(s) synced ({len(SIGN_PARTNERS_CACHE)} total)"
                 )
 
@@ -8298,28 +8747,22 @@ async def on_ready():
     if checked_units:
         print(f"[ValueList] Checked {checked_units} items ({changed_units} updated, {len(VALUE_ITEMS_CACHE)} total cached)")
 
-    for ch_id, room in list(TEMP_VOICE_CACHE.items()):
-        guild = bot.get_guild(room["guild_id"])
-        ch = guild.get_channel(ch_id) if guild else None
-        if not isinstance(ch, discord.VoiceChannel):
-            if guild:
-                await delete_lfg_posts_for_voice(guild, ch_id)
-            remove_temp_voice_record(ch_id)
-            continue
-        humans = [m for m in ch.members if not m.bot]
-        if not humans:
-            await delete_temp_voice_channel(ch, reason="Startup cleanup of empty temp voice")
-
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):
-    print(f"[GuildJoin] Added to {guild.name} (ID: {guild.id}) | Members: {guild.member_count:,}")
+    print(f"[GuildJoin] Added to {guild.name} (ID: {guild.id}) | Members: {guild.member_count or 0:,}")
+    await asyncio.to_thread(get_guild_settings,guild.id)
     await sync_commands_instant_to_guilds(guild)
 
 
 @bot.event
 async def on_guild_remove(guild: discord.Guild):
     print(f"[GuildRemove] Removed from {guild.name} (ID: {guild.id})")
+    for cache in (SETTINGS_CACHE,WFL_EMOJI_CACHE,STARBOARD_LOCKS,WFL_BACKOFF_UNTIL,WFL_QUEUES):
+        cache.pop(guild.id,None)
+    worker = WFL_WORKERS.pop(guild.id,None)
+    if worker:
+        worker.cancel()
 
 
 @bot.event
@@ -8329,28 +8772,14 @@ async def on_guild_emojis_update(guild: discord.Guild, before, after):
 
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    if member.bot:
+    if member.bot or before.channel==after.channel:
         return
-
-    guild = member.guild
-    settings = get_guild_settings(guild.id)
-    jtc_id = settings.get("jtc_channel_id")
-
-    if before.channel and before.channel.id in TEMP_VOICE_CACHE:
-        humans_left = [m for m in before.channel.members if not m.bot]
-        if len(humans_left) == 0:
-            await delete_temp_voice_channel(before.channel, reason="All members left temporary voice channel")
-        else:
-            touch_temp_voice_activity(before.channel.id)
-            await refresh_lfg_posts_for_voice(before.channel)
-
-    if after.channel and after.channel.id in TEMP_VOICE_CACHE:
-        touch_temp_voice_activity(after.channel.id)
-        await refresh_lfg_posts_for_voice(after.channel)
-
-    if jtc_id and after.channel and after.channel.id == jtc_id:
-        if not before.channel or before.channel.id != jtc_id:
-            await handle_join_to_create(member, after.channel)
+    g = member.guild
+    for ch,action in ((before.channel,"Left"),(after.channel,"Joined")):
+        if ch and ch.id in TEMP_VOICE_CACHE:
+            await reconcile(g,ch.id,f"{action} <@{member.id}>")
+    if after.channel and after.channel.id==get_guild_settings(g.id).get("jtc_channel_id"):
+        await handle_join_to_create(member,after.channel)
 
 
 @bot.event
@@ -8367,13 +8796,11 @@ async def on_message(message: discord.Message):
         if isinstance(message.author, discord.Member) and settings.get("clan_tag_enabled"):
             asyncio.create_task(check_and_sync_member_clan_tag(message.author, settings))
 
-        if message.channel.id in TEMP_VOICE_CACHE:
-            touch_temp_voice_activity(message.channel.id)
 
         if settings.get("signs_channel_id") and message.channel.id == settings["signs_channel_id"]:
             full_text = _collect_message_full_text(message)
             if full_text.strip():
-                parse_and_apply_sign_changelog(
+                await asyncio.to_thread(parse_and_apply_sign_changelog,
                     full_text,
                     guild=message.guild,
                     mentions=list(message.mentions),
@@ -8396,11 +8823,13 @@ async def on_message(message: discord.Message):
 async def on_message_edit(before: discord.Message, after: discord.Message):
     if after.author.bot or not after.guild:
         return
+    if await handle_antiscam_check(after,get_guild_settings(after.guild.id)):
+        return
     settings = get_guild_settings(after.guild.id)
     if settings.get("signs_channel_id") and after.channel.id == settings["signs_channel_id"]:
         full_text = _collect_message_full_text(after)
         if full_text.strip():
-            parse_and_apply_sign_changelog(
+            await asyncio.to_thread(parse_and_apply_sign_changelog,
                 full_text,
                 guild=after.guild,
                 mentions=list(after.mentions),
@@ -8428,7 +8857,7 @@ async def on_member_join(member: discord.Member):
     autorole_id = settings["autorole_id"]
     if autorole_id:
         role = member.guild.get_role(autorole_id)
-        if role and member.guild.me.top_role > role:
+        if safe_role(role):
             try:
                 await member.add_roles(role, reason="Join Auto-Role")
             except Exception:
@@ -8440,11 +8869,15 @@ async def on_member_join(member: discord.Member):
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
     settings = get_guild_settings(after.guild.id)
+    if before.roles!=after.roles and staff(before)!=staff(after):
+        for cid,room in list(TEMP_VOICE_CACHE.items()):
+            if room["guild_id"]==after.guild.id:
+                RESTORED.discard(cid)
     if before.premium_since is not None and after.premium_since is None:
         booster_role_id = settings["booster_role_id"]
         if booster_role_id:
             role = after.guild.get_role(booster_role_id)
-            if role and role in after.roles:
+            if safe_role(role) and role in after.roles:
                 try:
                     await after.remove_roles(role, reason="Server Boost expired")
                 except Exception:
@@ -8455,6 +8888,19 @@ async def on_member_update(before: discord.Member, after: discord.Member):
 
 @tasks.loop(seconds=20)
 async def background_scheduler():
+    try:
+        await scheduler_tick()
+    except Exception as exc:
+        report("scheduler",exc)
+
+
+def sql(query,args=(),one=False):
+    with get_db() as conn:
+        cur = conn.execute(query,args)
+        return cur.fetchone() if one else cur.fetchall()
+
+
+async def scheduler_tick():
     now_ts = int(time.time())
     now_f = time.time()
 
@@ -8467,16 +8913,16 @@ async def background_scheduler():
                 break
         asyncio.create_task(sync_value_list_from_website(target_url))
 
+    for uid,stamp in list(CALC_COOLDOWNS.items()):
+        if now_f-stamp>60:
+            CALC_COOLDOWNS.pop(uid,None)
     # 1.5 Periodic RAM cooldown cleanup
-    if len(VOICE_CREATE_COOLDOWNS) > 2000:
-        cutoff_vc = now_f - 60.0
-        for uid in [u for u, t in VOICE_CREATE_COOLDOWNS.items() if t < cutoff_vc]:
-            VOICE_CREATE_COOLDOWNS.pop(uid, None)
-    if len(LFG_POST_COOLDOWNS) > 2000:
+
+    if LFG_POST_COOLDOWNS:
         cutoff_lfg = now_f - 60.0
         for uid in [u for u, t in LFG_POST_COOLDOWNS.items() if t < cutoff_lfg]:
             LFG_POST_COOLDOWNS.pop(uid, None)
-    if len(CLAN_TAG_CHECK_COOLDOWNS) > 3000:
+    if CLAN_TAG_CHECK_COOLDOWNS:
         cutoff_tag = now_f - 90.0
         for uid in [u for u, t in CLAN_TAG_CHECK_COOLDOWNS.items() if t < cutoff_tag]:
             CLAN_TAG_CHECK_COOLDOWNS.pop(uid, None)
@@ -8487,31 +8933,22 @@ async def background_scheduler():
     for gid in [g for g, until in WFL_BACKOFF_UNTIL.items() if until < now_f]:
         WFL_BACKOFF_UNTIL.pop(gid, None)
 
-    # 2. Backup sweep: delete temporary voice rooms & linked LFG posts when completely empty
-    for ch_id, room in list(TEMP_VOICE_CACHE.items()):
-        guild = bot.get_guild(room["guild_id"])
-        ch = guild.get_channel(ch_id) if guild else None
-        if not isinstance(ch, discord.VoiceChannel):
-            if guild:
-                await delete_lfg_posts_for_voice(guild, ch_id)
-            remove_temp_voice_record(ch_id)
-            continue
-
-        humans = [m for m in ch.members if not m.bot]
-        if len(humans) == 0:
-            await delete_temp_voice_channel(ch, reason="Temporary voice channel empty")
 
     # 3. Check expired polls
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            "SELECT message_id, channel_id, guild_id FROM polls WHERE is_closed = 0 AND ends_at > 0 AND ends_at <= ?",
-            (now_ts,),
-        )
-        expired_polls = c.fetchall()
-        for msg_id, ch_id, guild_id in expired_polls:
-            c.execute("UPDATE polls SET is_closed = 1 WHERE message_id = ?", (msg_id,))
-        conn.commit()
+    def expire_polls_db():
+        with get_db() as conn:
+            c = conn.cursor()
+            c.execute(
+                "SELECT message_id, channel_id, guild_id FROM polls WHERE is_closed = 0 AND ends_at > 0 AND ends_at <= ?",
+                (now_ts,),
+            )
+            expired_polls = c.fetchall()
+            for msg_id, _ch_id, _guild_id in expired_polls:
+                c.execute("UPDATE polls SET is_closed = 1 WHERE message_id = ?", (msg_id,))
+            conn.commit()
+        return expired_polls
+    expired_polls = await asyncio.to_thread(expire_polls_db)
+
 
     for msg_id, ch_id, guild_id in expired_polls:
         guild = bot.get_guild(guild_id)
@@ -8519,67 +8956,58 @@ async def background_scheduler():
         if isinstance(ch, discord.TextChannel):
             try:
                 msg = await ch.fetch_message(msg_id)
-                state = get_poll_state(msg_id)
+                state = await asyncio.to_thread(get_poll_state,msg_id)
                 if state:
                     await refresh_poll_message(guild, msg, state)
             except Exception:
                 pass
 
     # 4. Check scheduled events reminders & start
-    with get_db() as conn:
-        c = conn.cursor()
-        c.execute(
-            """
-            SELECT message_id, channel_id, guild_id, role_id, title, subtitle,
-                   description, image_url, start_ts, remind_minutes, reminded, started
-            FROM scheduled_events WHERE started = 0
-            """
-        )
-        events = c.fetchall()
+    events = await asyncio.to_thread(sql,"""SELECT message_id,channel_id,guild_id,role_id,title,subtitle,
+        description,image_url,start_ts,remind_minutes,reminded,started FROM scheduled_events WHERE started=0""")
+    for ev in events:
+        msg_id, ch_id, guild_id, role_id, title, subtitle, desc, img_url, start_ts, rem_min, reminded, started = ev
+        start_ts = start_ts or 0
+        rem_min = rem_min or 10
+        if start_ts <= 0:
+            continue
+        guild = bot.get_guild(guild_id)
+        ch = guild.get_channel(ch_id) if guild else None
 
-        for ev in events:
-            msg_id, ch_id, guild_id, role_id, title, subtitle, desc, img_url, start_ts, rem_min, reminded, started = ev
-            start_ts = start_ts or 0
-            rem_min = rem_min or 10
-            if start_ts <= 0:
-                continue
-            guild = bot.get_guild(guild_id)
-            ch = guild.get_channel(ch_id) if guild else None
+        if not reminded and now_ts >= (start_ts - rem_min * 60) and now_ts < start_ts:
+            await asyncio.to_thread(sql,"UPDATE scheduled_events SET reminded = 1 WHERE message_id = ?", (msg_id,))
 
-            if not reminded and now_ts >= (start_ts - rem_min * 60) and now_ts < start_ts:
-                c.execute("UPDATE scheduled_events SET reminded = 1 WHERE message_id = ?", (msg_id,))
-                conn.commit()
-                if isinstance(ch, discord.TextChannel):
-                    role_mention = f"<@&{role_id}>" if role_id else ""
-                    try:
-                        await ch.send(
-                            f"⏰ {role_mention} **{title}** starts <t:{start_ts}:R>!",
-                            allowed_mentions=discord.AllowedMentions(roles=True),
-                        )
-                    except Exception:
-                        pass
+            if isinstance(ch, discord.TextChannel):
+                role_mention = f"<@&{role_id}>" if role_id else ""
+                try:
+                    await ch.send(
+                        f"⏰ {role_mention} **{title[:200]}** starts <t:{start_ts}:R>!",
+                        allowed_mentions=discord.AllowedMentions(roles=[discord.Object(role_id)] if role_id else False,users=False,everyone=False),
+                    )
+                except Exception:
+                    pass
 
-            if now_ts >= start_ts:
-                c.execute("UPDATE scheduled_events SET started = 1, reminded = 1 WHERE message_id = ?", (msg_id,))
-                c.execute("SELECT COUNT(*) FROM event_followers WHERE message_id = ?", (msg_id,))
-                f_count = c.fetchone()[0]
-                conn.commit()
-                if isinstance(ch, discord.TextChannel):
-                    try:
-                        msg_obj = await ch.fetch_message(msg_id)
-                        embed = build_event_embed(
-                            guild=guild,
-                            title=title,
-                            subtitle=subtitle or "",
-                            description=desc or "",
-                            start_ts=start_ts,
-                            followers_count=f_count,
-                            image_url=img_url or "",
-                            started=True,
-                        )
-                        await msg_obj.edit(embed=embed, view=EventFollowView(count=f_count, disabled=True))
-                    except Exception:
-                        pass
+        if now_ts >= start_ts:
+            await asyncio.to_thread(sql,"UPDATE scheduled_events SET started = 1, reminded = 1 WHERE message_id = ?", (msg_id,))
+            count = await asyncio.to_thread(sql,"SELECT COUNT(*) FROM event_followers WHERE message_id = ?", (msg_id,))
+            f_count = count[0][0]
+
+            if isinstance(ch, discord.TextChannel):
+                try:
+                    msg_obj = await ch.fetch_message(msg_id)
+                    embed = build_event_embed(
+                        guild=guild,
+                        title=title,
+                        subtitle=subtitle or "",
+                        description=desc or "",
+                        start_ts=start_ts,
+                        followers_count=f_count,
+                        image_url=img_url or "",
+                        started=True,
+                    )
+                    await msg_obj.edit(embed=embed, view=EventFollowView(count=f_count, disabled=True))
+                except Exception:
+                    pass
 
 
 @background_scheduler.before_loop
@@ -8588,28 +9016,31 @@ async def before_scheduler():
 
 
 @bot.command(name="sync")
-@commands.has_permissions(administrator=True)
+@commands.guild_only()
+@commands.has_guild_permissions(administrator=True)
 async def sync_commands(ctx: commands.Context):
-    msg = await ctx.send("⏳ Clearing global duplicates & syncing commands instantly to this server...")
-    count = await sync_commands_instant_to_guilds()
-    set_bot_meta("command_tree_sig", compute_command_tree_signature())
-    await msg.edit(content=f"✅ Instantly synced **{count}** commands to all servers (0 duplicates, visible immediately)!")
+    msg = await ctx.send("Syncing commands to this server…")
+    count = await sync_commands_instant_to_guilds(ctx.guild)
+
+    await msg.edit(content=f"Synced **{count}** commands.")
 
 
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     if isinstance(error, commands.CommandNotFound):
         return
-    raise error
+    report("command",error)
+    await ctx.send("Command failed. Check your permissions.")
+
+
+@bot.event
+async def on_error(event,*args,**kwargs):
+    report(event,sys.exc_info()[1])
 
 
 @bot.tree.error
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    text = f"⚠️ Error: `{error}`"
-    if interaction.response.is_done():
-        await interaction.followup.send(text, ephemeral=True)
-    else:
-        await interaction.response.send_message(text, ephemeral=True)
+async def on_app_command_error(interaction,error):
+    await failure(interaction,error)
 
 
 # -------------------------------------------------------------

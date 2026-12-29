@@ -1,0 +1,332 @@
+"""Offline suite. Run python test_bot.py next to bot.py. Never connects to Discord."""
+
+import asyncio
+import os
+import sqlite3
+import tempfile
+import unittest
+import time
+import inspect
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace as NS
+from contextlib import closing
+import discord
+
+tmp = tempfile.TemporaryDirectory()
+os.environ.update(
+    DATA_DIR=tmp.name,
+    PYTHON_DOTENV_DISABLED="1",
+    VC_STAFF_ROLE_IDS="77",
+    VC_STAFF_CHANNEL_ID="888",
+    VC_BLOCKED_WORDS="bannedword",
+)
+db = Path(tmp.name) / "bot_database.db"
+with closing(sqlite3.connect(db)) as c:
+    c.executescript("""
+    CREATE TABLE user_voice_presets(user_id INTEGER PRIMARY KEY,custom_name TEXT,user_limit INTEGER,
+        default_locked INTEGER,default_hidden INTEGER);
+    INSERT INTO user_voice_presets VALUES(7,'Squad',8,1,0);
+    CREATE TABLE temp_voices(channel_id INTEGER PRIMARY KEY,guild_id INTEGER,owner_id INTEGER,
+        control_message_id INTEGER,created_at INTEGER,last_active_at INTEGER,last_renamed_at INTEGER,
+        is_locked INTEGER,is_hidden INTEGER);
+    INSERT INTO temp_voices VALUES(90,17,7,67,1,1,100,1,0);
+    CREATE TABLE scheduled_events(message_id INTEGER PRIMARY KEY,starts_at INTEGER,remind_before INTEGER,is_started INTEGER);
+    INSERT INTO scheduled_events VALUES(918,12345,42,1);
+    """)
+import bot as b
+
+
+class Person:
+    def __init__(self, g, uid, vc):
+        self.guild, self.id, self.bot = g, uid, False
+        self.voice = NS(channel=vc)
+        self.display_name = "Member"
+        self.mention = f"<@{uid}>"
+        self.guild_permissions = NS(administrator=False)
+        self.roles = []
+        self.move_to = AsyncMock()
+
+
+class Checks(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        b.COOLDOWN.clear()
+        b.RESTORED.clear()
+        g = self.g = MagicMock()
+        g.id, g.owner_id, g.unavailable, g.bitrate_limit = 17, 110, False, 96000
+        vc = self.vc = MagicMock(spec=discord.VoiceChannel)
+        vc.id, vc.guild, vc.name, vc.bitrate, vc.rtc_region, vc.user_limit = 92, g, "Room", 64000, None, 0
+        self.users = {x: Person(g, x, vc) for x in range(10, 21)}
+        g.me = Person(g, 999, vc)
+        g.me.bot = True
+        g.get_member.side_effect = self.users.get
+        g.get_channel.return_value = vc
+        vc.voice_states = {x: 1 for x in self.users}
+        vc.members = list(self.users.values())
+        vc.send = AsyncMock(return_value=NS(id=88))
+        vc.get_partial_message.return_value.edit = AsyncMock()
+        vc.edit = AsyncMock()
+        vc.delete = AsyncMock()
+        self.i = NS(guild=g, user=self.users[10], response=AsyncMock(), followup=AsyncMock(), message=NS(id=21))
+        self.r = dict(
+            owner_id=10,
+            channel_id=92,
+            guild_id=17,
+            control_message_id=0,
+            created_at=1,
+            last_active_at=1,
+            last_renamed_at=0,
+            is_locked=False,
+            is_hidden=False,
+        )
+        b.hydrate(self.r, dict(b.BASE, name="Room"))
+        b.sql("DELETE FROM vc_state WHERE key LIKE 'profile:17:1%' OR key LIKE 'policy:%'")
+        b.persist(self.r)
+        b.load_rooms()
+
+    async def act(self, a, v=None):
+        b.COOLDOWN.clear()
+        return await b.change(self.i, self.vc, self.r, a, v)
+
+    def test_backup_migration(self):
+        b.check_and_update_schema()
+        backups = list(Path(tmp.name).glob("*.bak"))
+        self.assertEqual(len(backups), 1)
+        with closing(sqlite3.connect(backups[0])) as c:
+            self.assertEqual(c.execute("SELECT custom_name FROM user_voice_presets").fetchone()[0], "Squad")
+            self.assertIsNone(c.execute("SELECT name FROM sqlite_master WHERE name='vc_state'").fetchone())
+        self.assertEqual(
+            b.sql("SELECT start_ts,remind_minutes,started FROM scheduled_events WHERE message_id=918"),
+            [(12345, 42, 1)],
+        )
+        self.assertEqual(b.profile(17, 7)["settings"]["limit"], 8)
+        self.assertEqual(b.TEMP_VOICE_CACHE[90]["control_message_id"], 67)
+        self.assertEqual(b.sql("PRAGMA journal_mode"), [("wal",)])
+        with b.get_db() as c:
+            pass
+        with self.assertRaises(sqlite3.ProgrammingError):
+            c.execute("SELECT 1")
+
+    def test_filter(self):
+        for s in [
+            "@HERE",
+            "@everyone",
+            "discord.gg/xyz",
+            "DISCORD.com/invite/a",
+            "a\u200bb",
+            "bannedword",
+            "\u2800",
+            "ＤＩＳＣＯＲＤ.gg/abc",
+            "a" * 101,
+        ]:
+            with self.assertRaises(b.RoomError, msg=s):
+                b.clean_voice(s)
+        self.assertEqual(b.clean_voice("🎮 Squad"), "🎮 Squad")
+        self.assertEqual(b.clean_voice("", 500, True), "")
+
+    async def test_quota(self):
+        await self.act("Rename", "Alpha")
+        await self.act("Rename", "Beta")
+        await self.act("Set status", "Ready")
+        b.load_rooms()
+        self.r = b.TEMP_VOICE_CACHE[92]
+        with self.assertRaisesRegex(b.RoomError, "<t:"):
+            await self.act("Rename", "Gamma")
+        self.assertEqual(b.rename_window({"renames": [10, 20]}, 609), 610)
+        self.assertEqual(b.rename_window({"renames": [10, 20]}, 610), 0)
+
+    async def test_profile(self):
+        await self.act("Trusted ±", self.users[11])
+        await self.act("Block ±", self.users[12])
+        await self.act("Limit", "7")
+        await self.act("Soundboard")
+        await self.act("Save 1")
+        await self.act("Unlimited")
+        await self.act("Apply 1")
+        b.load_rooms()
+        p = b.profile(17, 10)
+        self.assertEqual((p["trusted"], p["blocked"]), ([11], [12]))
+        self.assertFalse(p["slots"]["1"]["use_soundboard"])
+        self.assertEqual(p["settings"]["limit"], 7)
+        self.assertFalse(b.profile(18, 10)["blocked"])
+        with self.assertRaises(b.RoomError):
+            await self.act("Bitrate", "128")
+        with self.assertRaises(b.RoomError):
+            await self.act("Limit", "-1")
+
+    async def test_creation(self):
+        self.i.user = self.users[13]
+        trigger = NS(id=777, category=None)
+        self.i.user.voice.channel = trigger
+        self.vc.id = 333
+        b.forget(333)
+        b.TEMP_VOICE_CACHE.pop(333, None)
+        p = b.profile(17, 13)
+        p["settings"].update(name="Favorite", slow=3, locked=True)
+        with b.get_db() as c:
+            b.put(c, "profile:17:13", p)
+
+        async def create(**kw):
+            inspect.signature(discord.Guild.create_voice_channel).bind(self.g, **kw)
+            self.assertEqual(kw["name"], "Favorite")
+            return self.vc
+
+        self.g.create_voice_channel = AsyncMock(side_effect=create)
+        await asyncio.gather(*(b.handle_join_to_create(self.i.user, trigger) for _ in range(10)))
+        self.g.create_voice_channel.assert_awaited_once()
+        self.assertEqual(b.TEMP_VOICE_CACHE[333]["renames"], [])
+        self.vc.edit.assert_awaited_once_with(slowmode_delay=3)
+        await b.retire(self.g, 333)
+
+    def test_cooldown_and_ban(self):
+        b.cooldown("x", 30, 100)
+        with self.assertRaises(b.RoomError):
+            b.cooldown("x", 30, 129)
+        b.cooldown("x", 30, 130)
+        self.assertTrue(b.policy(17, 10, {"until": 110}, now=100))
+        self.assertIsNone(b.policy(17, 10, now=110))
+        self.assertTrue(b.policy(17, 10, {"until": 0}))
+        self.assertIsNone(b.policy(17, 10, {}))
+
+    async def test_mute_and_access(self):
+        u = self.users[11]
+        await self.act("Mute", u)
+        self.assertIs(self.vc.edit.await_args.kwargs["overwrites"][u].speak, False)
+        await self.act("Unmute", u)
+        self.assertNotIn(u, self.vc.edit.await_args.kwargs["overwrites"])
+        u.roles = [NS(id=77)]
+        with self.assertRaises(b.RoomError):
+            await self.act("Ban", u)
+        self.i.user = self.users[12]
+        with self.assertRaises(b.RoomError):
+            b.authorize(self.i, self.vc, self.r, "Permit")
+        self.r["co"] = [12]
+        b.authorize(self.i, self.vc, self.r, "Permit")
+        with self.assertRaises(b.RoomError):
+            b.authorize(self.i, self.vc, self.r, "Transfer")
+        with self.assertRaises(b.RoomError):
+            await self.act("Kick", self.users[10])
+
+    async def test_recovery(self):
+        self.r.update(co=[11, 12], absent=1)
+        b.persist(self.r)
+        b.load_rooms()
+        self.vc.voice_states = {11: 1, 12: 1}
+        await b.reconcile(self.g, 92)
+        self.assertEqual(b.TEMP_VOICE_CACHE[92]["owner_id"], 11)
+        self.vc.send.assert_awaited_once()
+        b.RESTORED.clear()
+        await b.reconcile(self.g, 92)
+        self.vc.send.assert_awaited_once()
+        self.vc.get_partial_message.return_value.edit.assert_awaited_once()
+
+    async def test_orphan(self):
+        self.vc.voice_states = {}
+        self.vc.delete.side_effect = RuntimeError
+        with self.assertRaises(RuntimeError):
+            await b.reconcile(self.g, 92)
+        b.load_rooms()
+        self.assertIn(92, b.TEMP_VOICE_CACHE)
+        self.vc.delete.side_effect = None
+        await b.reconcile(self.g, 92)
+        b.load_rooms()
+        self.assertNotIn(92, b.TEMP_VOICE_CACHE)
+
+    async def test_grace_claim(self):
+        self.assertIsNone(b.next_owner(self.r, [], 100))
+        self.assertIsNone(b.next_owner(self.r, [11], 174))
+        self.assertIsNone(b.next_owner(self.r, [10], 175))
+        self.assertEqual(self.r["absent"], 0)
+        self.i.user = self.users[11]
+        self.vc.voice_states = {11: 1}
+        self.r["absent"] = int(time.time()) - 76
+        await self.act("Claim")
+        self.assertEqual(self.r["owner_id"], 11)
+
+    async def test_knock(self):
+        self.r["cfg"]["locked"] = True
+        self.i.user = self.users[11]
+        self.i.user.voice = None
+        await self.act("Knock")
+        self.i.user = self.users[10]
+        self.i.message = NS(id=88, edit=AsyncMock())
+        await self.act("Accept")
+        self.assertIn(11, self.r["permit"])
+        with self.assertRaises(b.RoomError):
+            await self.act("Accept")
+
+    async def test_views(self):
+        with patch.object(b.voice_sweep, "start"), patch.object(b.background_scheduler, "start"):
+            await b.bot.setup_hook()
+        self.assertGreaterEqual(len(b.bot.persistent_views), 7)
+        keys = [x.custom_id for v in b.bot.persistent_views for x in v.children if x.custom_id]
+        self.assertEqual(len(keys), len(set(keys)))
+        for cmd in b.bot.tree.get_commands():
+            cmd.to_dict(b.bot.tree)
+        for a in b.FIELDS:
+            b.RoomModal(92, a, self.r["cfg"], self.g).to_components()
+        self.assertEqual(len(b.VoiceControlView().to_components()), 5)
+
+    async def test_poll_deadline(self):
+        b.sql("INSERT OR REPLACE INTO polls(message_id,options_packed,ends_at) VALUES(21,?,1)", ("a\nb",))
+        with self.assertRaisesRegex(b.RoomError, "ended"):
+            await b.handle_poll_vote(self.i, 0)
+        b.LAST_VALUE_WEB_SYNC = time.time()
+        await b.scheduler_tick()
+        self.assertEqual(b.sql("SELECT is_closed FROM polls WHERE message_id=21"), [(1,)])
+
+    async def test_parallel_votes(self):
+        b.sql("DELETE FROM poll_votes WHERE message_id=22")
+        b.sql(
+            "INSERT OR REPLACE INTO polls(message_id,options_packed) VALUES(22,?)", ("A\\nB".replace("\\n", "\n"),)
+        )
+        self.i.message.id = 22
+        with patch.object(b, "schedule_debounced_poll_refresh"):
+            await asyncio.gather(*(b.handle_poll_vote(self.i, 0) for _ in range(31)))
+        self.assertEqual(b.sql("SELECT COUNT(*) FROM poll_votes WHERE message_id=22"), [(1,)])
+
+    def test_sql_bindings(self):
+        import ast
+
+        tree = ast.parse(Path(b.__file__).read_text(encoding="utf8"))
+        checked = 0
+        with b.get_db() as c:
+            for n in ast.walk(tree):
+                if not isinstance(n, ast.Call) or getattr(n.func, "attr", "") != "execute" or not n.args:
+                    continue
+                q = getattr(n.args[0], "value", None)
+                if not isinstance(q, str) or not q.strip().upper().startswith(
+                    ("SELECT", "INSERT", "UPDATE", "DELETE")
+                ):
+                    continue
+                if ":" in q:
+                    continue
+                count = q.count("?")
+                if len(n.args) > 1 and isinstance(n.args[1], ast.Tuple):
+                    self.assertEqual(count, len(n.args[1].elts), q)
+                c.execute("EXPLAIN " + q, [None] * count)
+                checked += 1
+        self.assertGreater(checked, 60)
+
+    def test_regressions(self):
+        for value in ("-10", "1e999", "inf", "NaN", "9" * 500):
+            self.assertIsNone(b.parse_numeric_value(value))
+        self.assertEqual(b.parse_numeric_value("1,000 - 2,000"), 1500)
+        self.assertFalse(b.valid_site("https://127.0.0.1"))
+        self.assertTrue(b.valid_site(b.DEFAULT_VALUE_LIST_URL))
+        e = b.SizedEmbed(description="x" * 5000)
+        for _ in range(35):
+            e.add_field(name="n", value="v" * 2000)
+        d = e.to_dict()
+        self.assertLessEqual(len(discord.Embed.from_dict(d)), 6000)
+        self.assertLessEqual(len(d["fields"]), 25)
+        for k in range(75):
+            b.record(self.r, str(k))
+        self.assertEqual(len(self.r["log"]), 60)
+
+
+if __name__ == "__main__":
+    try:
+        unittest.main(verbosity=2)
+    finally:
+        tmp.cleanup()

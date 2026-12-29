@@ -1,2 +1,8 @@
 .env
-   *.db
+*.db
+*.db-shm
+*.db-wal
+*.bak
+*.bak.tmp
+__pycache__/
+.venv/
