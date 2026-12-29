@@ -485,6 +485,24 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.r["log"]), 60)
 
 
+class ValueAnnouncements(unittest.IsolatedAsyncioTestCase):
+    async def test_report(self):
+        fence = chr(96) * 3
+        changes = b.import_value_report(f"{fence}py\n{b.DEC29_REPORT}{fence}")
+        self.assertEqual(len(changes), 7)
+        item = b.find_value_item("gilbert")
+        self.assertEqual(item["name"], "Gilbert Cameraman")
+        self.assertEqual(item["demand_text"], "7/10")
+        self.assertEqual(item["stability_text"], "Overpaid | Manipulated")
+        self.assertEqual(b.parse_numeric_value(item["value_text"]), 350000)
+        self.assertEqual(b.parse_value_range("1.5k - 2K"), (1500, 2000, False))
+        self.assertEqual((await b.unit_name_autocomplete(None, "Gilbert"))[0].value, item["name"])
+        b.upsert_value_item(item["name"], value_text="1", source="auto-check")
+        self.assertEqual(b.find_value_item("Gilbert")["value_text"], "350k")
+        self.assertEqual(b.find_value_item("Chaos Cameraman")["value_text"], "6500")
+        self.assertEqual(b.import_value_report("hello world"), [])
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

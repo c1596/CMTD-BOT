@@ -1023,9 +1023,12 @@ def normalize_sign_value_str(raw: str) -> str:
 
 
 def safe_numbers(text):
+    text = re.sub(r"(?<=\d)([kmb])\s*-\s*(?=\d)", r"\1 – ", text, flags=re.I)
     if re.search(r"(?:^|[^\d\s]\s*)[-−]\s*\d|(?:nan|inf)|\d[eE][+-]?\d",text,re.I) or text.lstrip().startswith(("-", "−")):
         return []
-    nums = [float(x.replace(",","")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?",text)]
+    scales = {"": 1, "k": 1000, "m": 10**6, "b": 10**9}
+    nums = [float(x.replace(",", "")) * scales[unit.lower()]
+            for x, unit in re.findall(r"(\d[\d,]*(?:\.\d+)?)(?:\s*([kmb])\b)?", text, re.I)]
     return nums if all(math.isfinite(x) and x<=1e20 for x in nums) else []
 
 
@@ -1562,6 +1565,22 @@ def upsert_value_item(
     now_ts = int(time.time())
     changed_fields: List[Tuple[str, str, str]] = []
 
+    # Allow a day for the website to catch up with the team's announcements.
+    if source == "announcement":
+        fields = {"value": value_text, "demand": demand_text, "status": stability_text}
+        key = "announcement:" + exact_key
+        locks = json.loads(get_bot_meta(key) or "{}")
+        locks.update({k: now_ts + 86400 for k, v in fields.items() if v is not None})
+        set_bot_meta(key, json.dumps(locks))
+    elif existing and source == "auto-check":
+        locks = json.loads(get_bot_meta("announcement:" + exact_key) or "{}")
+        if locks.get("value", 0) > now_ts:
+            value_text = prev_value_text = None
+        if locks.get("demand", 0) > now_ts:
+            demand_text = None
+        if locks.get("status", 0) > now_ts:
+            stability_text = None
+
     if existing:
         item_key = existing["item_key"]
         final_name = clean_display if (source == "auto-check" and clean_display) else existing["name"]
@@ -1864,7 +1883,7 @@ def apply_partner_sign_to_range(
     return round(vmin * mult_min), round(vmax * mult_max), False
 
 
-def parse_and_apply_value_changelog(raw_text: str) -> List[Dict[str, Any]]:
+def parse_and_apply_value_changelog(raw_text: str, *, announcement=False) -> List[Dict[str, Any]]:
     blocks = [b.strip() for b in re.split(r"\n\s*\n", raw_text.strip()) if b.strip()]
     parsed_changes: List[Dict[str, Any]] = []
 
@@ -1883,7 +1902,9 @@ def parse_and_apply_value_changelog(raw_text: str) -> List[Dict[str, Any]]:
         if not unit_header or len(unit_header) > 70:
             continue
 
-        existing = find_value_item(unit_header)
+        if announcement:
+            unit_header = {"chaos cam": "Chaos Cameraman"}.get(unit_header.lower(), unit_header)
+        existing = find_value_item(unit_header, strict_exact=announcement)
         display_name = existing["name"] if existing else unit_header
 
         new_val: Optional[str] = None
@@ -1961,7 +1982,7 @@ def parse_and_apply_value_changelog(raw_text: str) -> List[Dict[str, Any]]:
             demand_text=new_dem,
             stability_text=new_stab,
             sign_value_text=new_sign,
-            source="changelog",
+            source="announcement" if announcement else "changelog",
         )
         parsed_changes.append(
             {
@@ -1972,6 +1993,87 @@ def parse_and_apply_value_changelog(raw_text: str) -> List[Dict[str, Any]]:
         )
 
     return parsed_changes
+
+
+DEC29_REPORT = """Spider Tv
+Value: 10000 -> 8900
+
+Astro UTC
+Status: Overpaid | Unstable
+
+Engineer Cameraman
+Value: 7500 -> 7000
+
+Chaos Cam
+Value: 7000 -> 6500
+
+Scientist Tv
+Value: 8200 -> 8000
+
+Gilbert Cameraman
+Value: 350k
+Demand: 7/10
+Status: Overpaid | Manipulated
+
+Hacked Cameraman
+Value: 1400 -> 1000"""
+
+
+def import_value_report(text):
+    blocks = []
+    current = None
+    for line in text.splitlines():
+        line = line.strip(" *~"+chr(96))
+        if re.fullmatch(r"(?:value|demand|status|stability):\s*[^<>@]{1,60}(?:>\s*[^<>@]{1,60})?", line, re.I):
+            if current is not None:
+                current.append(line)
+        elif re.fullmatch(r"[\w .()'&+-]{1,70}", line):
+            current = [line]
+            blocks.append(current)
+        else:
+            current = None
+    raw = "\n\n".join("\n".join(b) for b in blocks if len(b)>1)
+    return parse_and_apply_value_changelog(raw, announcement=True)
+
+
+def apply_dec29_report():
+    if not get_bot_meta("cmtd_report_20261229"):
+        changes = import_value_report(DEC29_REPORT)
+        set_bot_meta("cmtd_report_20261229", "done")
+        print(f"[ValueChannel] Applied {len(changes)} units from Dec 29")
+
+
+value_channel_lock = asyncio.Lock()
+
+
+async def import_value_message(message):
+    if message.author.bot or not has_value_manager_access(message.author):
+        return
+    if message.channel.id != get_guild_settings(message.guild.id).get("value_channel_id"):
+        return
+    key = f"value_cursor:{message.channel.id}"
+    cursor = tuple(map(int, (await asyncio.to_thread(get_bot_meta, key) or "0:0").split(":")))
+    version = (message.id, int(message.edited_at.timestamp()*1000) if message.edited_at else 0)
+    if version <= cursor:
+        return
+    changes = await asyncio.to_thread(import_value_report, message.content)
+    if changes:
+        await asyncio.to_thread(set_bot_meta, key, f"{version[0]}:{version[1]}")
+        print(f"[ValueChannel] Imported {len(changes)} units from {message.id}")
+
+
+async def sync_value_channel(channel, message=None):
+    async with value_channel_lock:
+        if message:
+            await import_value_message(message)
+        elif isinstance(channel, discord.TextChannel):
+            try:
+                recent = [m async for m in channel.history(limit=50)]
+                for m in reversed(recent):
+                    if m.created_at.timestamp() >= time.time() - 3600:
+                        await import_value_message(m)
+            except discord.HTTPException as exc:
+                print(f"[ValueChannel] History unavailable ({exc.status})")
 
 
 def check_calc_cooldown(user_id: int) -> float:
@@ -7273,6 +7375,7 @@ class ValueSetupView(SafeView):
             content=f"✅ Value Changes channel set to <#{select.values[0].id}>.",
             view=self,
         )
+        await sync_value_channel(interaction.guild.get_channel(select.values[0].id))
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
@@ -9252,6 +9355,8 @@ async def on_ready():
     for g in sorted(bot.guilds, key=lambda x: x.member_count or 0, reverse=True):
         print(f"  -> [Guild] {g.name} (ID: {g.id}) | Members: {g.member_count or 0:,}")
 
+    if bot.get_guild(1553056911023153202):
+        await asyncio.to_thread(apply_dec29_report)
     current_sig = compute_command_tree_signature()
     saved_sig = await asyncio.to_thread(get_bot_meta,"command_tree_sig")
     if current_sig != saved_sig and bot.guilds:
@@ -9262,6 +9367,8 @@ async def on_ready():
 
     for guild in bot.guilds:
         s = await asyncio.to_thread(get_guild_settings,guild.id)
+        if s.get("value_channel_id"):
+            await sync_value_channel(guild.get_channel(s["value_channel_id"]))
         if s.get("wfl_channel_id"):
             await resolve_wfl_emojis(guild)
         if s.get("signs_channel_id"):
@@ -9327,6 +9434,8 @@ async def on_message(message: discord.Message):
             asyncio.create_task(check_and_sync_member_clan_tag(message.author, settings))
 
 
+        if message.channel.id == settings.get("value_channel_id"):
+            await sync_value_channel(message.channel, message)
         if settings.get("signs_channel_id") and message.channel.id == settings["signs_channel_id"]:
             full_text = _collect_message_full_text(message)
             if full_text.strip():
@@ -9356,6 +9465,8 @@ async def on_message_edit(before: discord.Message, after: discord.Message):
     if await handle_antiscam_check(after,get_guild_settings(after.guild.id)):
         return
     settings = get_guild_settings(after.guild.id)
+    if after.channel.id == settings.get("value_channel_id"):
+        await sync_value_channel(after.channel, after)
     if settings.get("signs_channel_id") and after.channel.id == settings["signs_channel_id"]:
         full_text = _collect_message_full_text(after)
         if full_text.strip():
