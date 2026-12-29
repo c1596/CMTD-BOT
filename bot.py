@@ -4434,26 +4434,31 @@ def next_owner(r, ids, now):
     return next((uid for uid in r["co"] if uid in ids), 0)
 
 
-def panel(r):
+def panel(r, vc):
     cfg = r["cfg"]
-    mode = "Hidden" if cfg["hidden"] else "Locked" if cfg["locked"] else "Open"
-    info = f"Owner <@{r['owner_id']}> • {mode} • Limit {cfg['limit'] or '∞'}\n"
-    info += "Co-owners " + (", ".join(f"<@{u}>" for u in r["co"]) or "—")
-    if r["absent"]:
-        info += f"\nClaim available <t:{r['absent'] + GRACE}:R> if the owner stays away."
-    e = SizedEmbed(title=cfg["name"], description=info, color=0x488BDD)
-    e.add_field(
-        name="Voice", value=f"{cfg['bitrate'] // 1000} kbps • {cfg['region'] or 'Auto'} • Slowmode {cfg['slow']}s"
-    )
-    e.add_field(name="Disabled", value=", ".join(k for k, v in MEDIA.items() if not cfg[v]) or "—")
+    count = sum(not m.bot for m in vc.members)
+    state = "Hidden" if cfg["hidden"] else "Visible"
+    access_label = "Locked" if cfg["locked"] else "Open"
+    members = f"{count} / {cfg['limit'] or '∞'}"
+    text = f"👑 <@{r['owner_id']}>"
+    if r["co"]:
+        text += "   •   Helpers " + ", ".join(f"<@{u}>" for u in r["co"])
     if cfg["status"]:
-        e.add_field(name="Status", value=cfg["status"], inline=False)
-    e.set_footer(text="Use /vc for private controls • Settings saved automatically")
+        text += "\n" + discord.utils.escape_markdown(cfg["status"])
+    if r["absent"]:
+        until = r["absent"] + GRACE
+        text += f"\nOwner away • Claim opens <t:{until}:R>" if time.time() < until else "\nOwner away • Claim available"
+    e = SizedEmbed(title=cfg["name"], description=text,
+                   color=0xE2A44A if cfg["locked"] or cfg["hidden"] else 0x37BD97)
+    e.add_field(name="Members", value=members)
+    e.add_field(name="Access", value=f"{access_label} · {state}")
+    e.add_field(name="Audio", value=f"{cfg['bitrate']//1000} kbps · {cfg['region'] or 'Auto'}")
+    e.set_footer(text="Members manages this room  •  /vc opens private controls")
     return e
 
 
 async def refresh(vc, r):
-    kwargs = dict(embed=panel(r), view=VoiceControlView(vc.id, r))
+    kwargs = dict(embed=panel(r, vc), view=VoiceControlView(vc.id, r))
     if r["control_message_id"]:
         try:
             await vc.get_partial_message(r["control_message_id"]).edit(**kwargs)
@@ -4690,16 +4695,30 @@ async def before_voice():
 
 PEOPLE = ["Permit", "Ban", "Kick", "Mute", "Unmute", "Co-owner ±", "Transfer", "Trusted ±", "Block ±"]
 FIELDS = {"Rename": 100, "Set status": 500, "Limit": 2, "Slowmode": 5, "Bitrate": 3}
-ACTIONS = list(MEDIA) + [
-    "Clear bans",
-    "Mute all ±",
-    "Find Squad",
-    "Watch Together",
-    "Reset profile",
-    "Delete room",
-]
+IN_ROOM = {"Kick", "Ban", "Mute", "Unmute", "Transfer", "Co-owner ±", "Trusted ±", "Block ±"}
+LIST_FIELDS = {
+    "Helpers": "co",
+    "Trusted": "trusted",
+    "Blocked": "blocked",
+    "Banned": "bans",
+    "Muted": "muted",
+    "Permitted": "permit",
+}
+
+
 SLOTS = [f"{a} {i}" for a in ("Save", "Apply") for i in range(1, 4)]
-HELPER = {"Permit", "Kick", "Mute", "Unmute", "Set status", "Accept", "Decline", "Blacklist"}
+HELPER = {
+    "Members",
+    "Settings",
+    "Permit",
+    "Kick",
+    "Mute",
+    "Unmute",
+    "Set status",
+    "Accept",
+    "Decline",
+    "Blacklist",
+}
 PUBLIC = {"Claim", "Call mod", "Watch Together", "Knock"}
 
 
@@ -4741,69 +4760,282 @@ class RoomModal(SafeModal):
         await run_action(i, self.cid, self.action, self.field.value)
 
 
+PRIMARY = discord.ButtonStyle.primary
+DANGER = discord.ButtonStyle.danger
+GREEN = discord.ButtonStyle.success
+GRAY = discord.ButtonStyle.secondary
+
+
+def room_button(view, row, label, emoji, callback, style=GRAY, key=None):
+    opts = {"custom_id": "jtc3:" + key} if key else {}
+    btn = discord.ui.Button(label=label, emoji=emoji, style=style, row=row, **opts)
+    btn.callback = callback
+    view.add_item(btn)
+    return btn
+
+
+def room_candidates(vc, r, actor):
+    """Only participants the actor can manage. Never enumerate guild.members."""
+    owner = actor.id == r["owner_id"]
+    return sorted(
+        (
+            m
+            for m in vc.members
+            if not m.bot
+            and m.id not in (actor.id, r["owner_id"])
+            and here(m, vc.id)
+            and (owner or (m.id not in r["co"] and not staff(m)))
+        ),
+        key=lambda m: (m.display_name.casefold(), m.id),
+    )
+
+
+def current_target(vc, r, actor, uid):
+    member = vc.guild.get_member(uid)
+    require(
+        member and here(member, vc.id) and uid in vc.voice_states, "That member left this room. Refresh the list."
+    )
+    require(not member.bot and uid not in (actor.id, r["owner_id"]), "Invalid target.")
+    require(actor.id == r["owner_id"] or (uid not in r["co"] and not staff(member)), "Protected member.")
+    return member
+
+
+def member_option(member, r):
+    badges = []
+    if member.id in r["co"]:
+        badges.append("Helper")
+    if member.id in r["muted"]:
+        badges.append("Muted")
+    if staff(member):
+        badges.append("Staff")
+    username = getattr(member, "name", None) or str(member.id)
+    return discord.SelectOption(
+        label=member.display_name[:100],
+        value=str(member.id),
+        description=" · ".join(["@" + username, *badges])[:100],
+        emoji="🔇" if member.id in r["muted"] else "👤",
+    )
+
+
+class RoomPeople(SafeView):
+    """An ephemeral, refreshable roster, with one page per 25 members."""
+
+    def __init__(self, vc, r, actor, page=0, selected=None, trusted=False):
+        super().__init__(timeout=150)
+        self.cid = vc.id
+        people = room_candidates(vc, r, actor)
+        pages = max(1, (len(people) + 24) // 25)
+        self.page = min(max(0, page), pages - 1)
+        batch = people[self.page * 25 : self.page * 25 + 25]
+        self.ids = {m.id for m in batch}
+        self.text = f"**In this room**  ·  {len(people)} available"
+        if pages > 1:
+            self.text += f"  ·  Page {self.page + 1}/{pages}"
+        if batch:
+            menu = discord.ui.Select(
+                placeholder="Choose a member in this room", options=[member_option(m, r) for m in batch], row=0
+            )
+            menu.callback = self.pick
+            self.add_item(menu)
+        else:
+            self.text += "\nNo other members to manage. Use Invite to grant access."
+        if selected and selected in self.ids:
+            target = current_target(vc, r, actor, selected)
+            self.text += f"\nManaging <@{selected}>"
+
+            def action(row, name, label, icon, style=GRAY):
+                room_button(self, row, label, icon, partial(self.act, name, selected), style)
+
+            if not staff(target):
+                muted = selected in r["muted"]
+                name = "Unmute" if muted else "Mute"
+                action(1, name, name, "🔊" if muted else "🔇", PRIMARY)
+                action(1, "Kick", "Kick", "👢", DANGER)
+                if actor.id == r["owner_id"]:
+                    action(1, "Ban", "Ban", "⛔", DANGER)
+            if actor.id == r["owner_id"]:
+                action(2, "Co-owner ±", "Remove helper" if selected in r["co"] else "Add helper", "🛡️")
+                action(2, "Transfer", "Transfer", "👑")
+                action(3, "Trusted ±", "Untrust" if trusted else "Trust", "⭐")
+                if not staff(target):
+                    action(3, "Block ±", "Block forever", "🚫", DANGER)
+        if self.page:
+            room_button(self, 4, "Prev", "◀️", partial(self.reload, -1))
+        room_button(self, 4, "Refresh", "🔄", partial(self.reload, 0))
+        if self.page + 1 < pages:
+            room_button(self, 4, "Next", "▶️", partial(self.reload, 1))
+
+    async def show(self, i, page, uid=None):
+        vc, r = room_for(i, self.cid)
+        authorize(i, vc, r, "Members")
+        if uid is not None:
+            current_target(vc, r, i.user, uid)
+            people = room_candidates(vc, r, i.user)
+            page = next((idx // 25 for idx, m in enumerate(people) if m.id == uid), page)
+        await i.response.defer()
+        trusted = False
+        if uid is not None and i.user.id == r["owner_id"]:
+            profile_data = await asyncio.to_thread(profile, vc.guild.id, i.user.id)
+            trusted = uid in profile_data["trusted"]
+        vc, r = room_for(i, self.cid)
+        authorize(i, vc, r, "Members")
+        view = RoomPeople(vc, r, i.user, page, uid, trusted)
+        await i.edit_original_response(content=view.text, view=view)
+
+    async def reload(self, delta, i):
+        await self.show(i, self.page + delta)
+
+    async def pick(self, i):
+        uid = int(i.data["values"][0])
+        require(uid in self.ids, "Refresh the member list.")
+        await self.show(i, self.page, uid)
+
+    async def act(self, a, uid, i):
+        vc, r = room_for(i, self.cid)
+        authorize(i, vc, r, a)
+        target = current_target(vc, r, i.user, uid)
+        if a in ("Transfer", "Ban", "Block ±"):
+            title = {
+                "Transfer": "Transfer ownership to",
+                "Ban": "Ban from this room:",
+                "Block ±": "Block in this and future rooms:",
+            }[a]
+            return await confirm_room(i, self.cid, a, f"{title} <@{uid}>?", target)
+        await run_action(i, self.cid, a, target, replace=True)
+
+
+async def confirm_room(i, cid, a, prompt, target=None):
+    view = SafeView(timeout=60)
+
+    async def confirm(j):
+        await run_action(j, cid, a, target, replace=True)
+
+    async def cancel(j):
+        await j.response.edit_message(content="Cancelled.", view=None)
+
+    room_button(view, 0, "Confirm", "✅", confirm, DANGER)
+    room_button(view, 0, "Cancel", None, cancel)
+    await i.response.edit_message(content=prompt, view=view)
+
+
+class SavedAccess(SafeView):
+    """Only IDs already on this owner's lists, including users who have left."""
+
+    def __init__(self, vc, r, p, field=None, page=0):
+        super().__init__(timeout=120)
+        self.cid, self.owner, self.field = vc.id, r["owner_id"], field
+        self.text = "**Access lists** · Select a list, then an entry to remove."
+        lists = {label: (p if key in p else r)[key] for label, key in LIST_FIELDS.items()}
+        menu = discord.ui.Select(
+            placeholder="Choose a list",
+            row=0,
+            options=[
+                discord.SelectOption(label=f"{label} ({len(ids)})", value=label, default=label == field)
+                for label, ids in lists.items()
+            ],
+        )
+        menu.callback = self.pick
+        self.add_item(menu)
+        if field:
+            ids = lists[field]
+            if not ids:
+                self.text += "\nThis list is empty."
+                return
+            page = min(page, (len(ids) - 1) // 25)
+            self.ids = ids[page * 25 : page * 25 + 25]
+            opts = []
+            for uid in self.ids:
+                m = vc.guild.get_member(uid)
+                opts.append(
+                    discord.SelectOption(
+                        label=m.display_name if m else f"Former member {uid}",
+                        description=f"@{m.name}" if m else None,
+                        value=str(uid),
+                    )
+                )
+            entries = discord.ui.Select(placeholder="Remove from " + field, options=opts, row=1)
+            entries.callback = self.remove
+            self.add_item(entries)
+            if page:
+                room_button(self, 2, "Prev", "◀️", partial(self.open, field, page - 1))
+            if len(ids) > (page + 1) * 25:
+                room_button(self, 2, "Next", "▶️", partial(self.open, field, page + 1))
+
+    async def pick(self, i):
+        await self.open(i.data["values"][0], 0, i)
+
+    async def open(self, field, page, i):
+        vc, r = room_for(i, self.cid)
+        authorize(i, vc, r, "Lists")
+        require(r["owner_id"] == self.owner and field in LIST_FIELDS, "Access list changed.")
+        await i.response.defer()
+        p = await asyncio.to_thread(profile, vc.guild.id, self.owner)
+        view = SavedAccess(vc, r, p, field, page)
+        await i.edit_original_response(content=view.text, view=view)
+
+    async def remove(self, i):
+        uid = int(i.data["values"][0])
+        require(uid in self.ids, "Entry unavailable.")
+        await run_action(i, self.cid, "Remove entry", (LIST_FIELDS[self.field], uid), replace=True)
+
+
 class VoiceControlView(SafeView):
     def __init__(self, cid=None, r=None, private=False):
         super().__init__(timeout=180 if private else None)
         self.cid = cid
-        for row, labels in enumerate(
-            [
-                ["Rename", "Set status", "Lock / Unlock", "Hide / Show", "Claim"],
-                ["Limit", "−1", "+1", "Unlimited", "Call mod"],
-            ]
-        ):
-            for idx, a in enumerate(labels):
-                b = discord.ui.Button(
-                    label=a,
-                    row=row,
-                    custom_id=f"jtc2:{row}:{idx}",
-                    style=discord.ButtonStyle.primary if idx == 0 else discord.ButtonStyle.secondary,
-                )
-                if a == "Claim" and r:
-                    b.disabled = not r["absent"] or time.time() < r["absent"] + GRACE
-                b.callback = partial(self.click, a)
-                self.add_item(b)
-        for row, (title, opts) in enumerate(
-            [
-                ("People & access", PEOPLE),
-                ("Media, quality & tools", ["Slowmode", "Bitrate", "RTC region"] + ACTIONS),
-                ("Personal presets", SLOTS),
-            ],
-            2,
-        ):
-            menu = discord.ui.Select(
-                placeholder=title,
-                options=[discord.SelectOption(label=x) for x in opts],
-                custom_id=f"jtc2:menu:{row}",
-                row=row,
-            )
-            menu.callback = partial(self.pick, menu)
-            self.add_item(menu)
-
-    async def pick(self, menu, i):
-        await self.click(i.data["values"][0], i)
+        cfg = r["cfg"] if r else BASE
+        for row, key, label, emoji, style in [
+            (0, "Members", "Members", "👥", PRIMARY),
+            (0, "Permit", "Invite", "🎟️", GREEN),
+            (0, "Settings", "Settings", "⚙️", GRAY),
+            (1, "Lock / Unlock", "Unlock" if cfg["locked"] else "Lock", "🔓" if cfg["locked"] else "🔒", GRAY),
+            (1, "Hide / Show", "Show" if cfg["hidden"] else "Hide", "👁️", GRAY),
+            (1, "Limit", "Limit", "🎚️", GRAY),
+            (2, "Find Squad", "Squad", "📣", GRAY),
+            (2, "Watch Together", "Watch", "🎬", GRAY),
+            (2, "Call mod", "Report", "🛡️", GRAY),
+        ]:
+            room_button(self, row, label, emoji, partial(self.click, key), style, key=key)
+        if not r or (r["absent"] and time.time() >= r["absent"] + GRACE):
+            room_button(self, 3, "Claim room", "👑", partial(self.click, "Claim"), GREEN, key="Claim")
 
     async def click(self, a, i):
         cid = self.cid or i.channel_id
         vc, r = room_for(i, cid)
         authorize(i, vc, r, a)
-        if a in FIELDS:
-            until = rename_window(r, time.time())
-            require(a != "Rename" or not until, f"Rename available <t:{until}:R>.")
-            return await i.response.send_modal(RoomModal(cid, a, r["cfg"], i.guild))
-        if a in PEOPLE or a == "RTC region":
-            view = SafeView(timeout=90)
-            item = (
-                discord.ui.UserSelect(placeholder=a)
-                if a in PEOPLE
-                else discord.ui.Select(options=[discord.SelectOption(label=x) for x in REGIONS])
+        if a == "Members":
+            view = RoomPeople(vc, r, i.user)
+            return await i.response.send_message(view.text, view=view, ephemeral=True)
+        if a == "Settings" and i.user.id != r["owner_id"]:
+            return await i.response.send_modal(RoomModal(cid, "Set status", r["cfg"], i.guild))
+        if a == "Settings":
+            return await i.response.send_message(
+                "**Room settings**", view=RoomSettings(vc, r, i.user), ephemeral=True
             )
+        if a == "Permit":
+            view = SafeView(timeout=90)
+            item = discord.ui.UserSelect(placeholder="Search the server to grant access")
 
             async def submit(j):
-                await run_action(j, cid, a, item.values[0])
+                await run_action(j, cid, a, item.values[0], replace=True)
 
             item.callback = submit
             view.add_item(item)
-            return await i.response.send_message(a, view=view, ephemeral=True)
+            return await i.response.send_message(
+                "**Invite** · Grant access even when locked or hidden.", view=view, ephemeral=True
+            )
+        if a == "Limit":
+            view = SafeView(timeout=90)
+
+            async def custom(j):
+                channel, room = room_for(j, cid)
+                authorize(j, channel, room, "Limit")
+                await j.response.send_modal(RoomModal(cid, "Limit", room["cfg"], j.guild))
+
+            room_button(view, 0, "Set limit", "🎚️", custom, PRIMARY)
+            for action in ("−1", "+1", "Unlimited"):
+                room_button(view, 0, action, None, partial(limit_step, cid, action))
+            return await i.response.send_message(limit_text(r), view=view, ephemeral=True)
         if a == "Find Squad":
             s = get_guild_settings(i.guild.id)
             channels = [i.guild.get_channel(s.get(f"lfg_channel_{n}_id")) for n in (1, 2)]
@@ -4812,7 +5044,85 @@ class VoiceControlView(SafeView):
             return await i.response.send_message(
                 "Find Squad", view=LfgBuilderView(vc, r, channels), ephemeral=True
             )
+        if self.cid and a in ("Lock / Unlock", "Hide / Show", "Claim"):
+            return await run_action(i, cid, a, replace=True, keep="panel")
         await run_action(i, cid, a)
+
+
+def limit_text(r):
+    return f"**Room limit** · {r['cfg']['limit'] or 'Unlimited'}"
+
+
+async def limit_step(cid, a, i):
+    await run_action(i, cid, a, replace=True, keep="limit")
+
+
+class RoomSettings(SafeView):
+    def __init__(self, vc, r, actor):
+        super().__init__(timeout=150)
+        self.cid = vc.id
+        cfg = r["cfg"]
+
+        def add(row, action, label, icon, style=GRAY):
+            room_button(self, row, label, icon, partial(self.click, action), style)
+
+        add(0, "Set status", "Status", "💬", PRIMARY)
+        if actor.id != r["owner_id"]:
+            return
+        add(0, "Rename", "Rename", "✏️")
+        add(0, "Lists", "Access lists", "📋")
+        add(1, "Bitrate", "Bitrate", "🎧")
+        add(1, "RTC region", "Region", "🌐")
+        add(1, "Slowmode", "Slowmode", "⏱️")
+        for idx, (key, flag) in enumerate(MEDIA.items()):
+            add(
+                2 + idx // 3,
+                key,
+                ["Soundboard", "External", "Video", "Activities", "Chat"][idx],
+                "🟢" if cfg[flag] else "⚫",
+            )
+        add(3, "Mute all ±", "Mute all" if not r["muted"] else "Toggle all", "🎙️")
+        opts = [
+            discord.SelectOption(
+                label=f"{a.split()[0]} preset {a[-1]}", value=a, emoji="💾" if a.startswith("Save") else "🎛️"
+            )
+            for a in SLOTS
+        ]
+        opts += [discord.SelectOption(label=a, emoji="⚠️") for a in ("Clear bans", "Reset profile", "Delete room")]
+        menu = discord.ui.Select(placeholder="Presets & room actions", options=opts, row=4)
+        menu.callback = self.pick
+        self.add_item(menu)
+
+    async def pick(self, i):
+        await self.click(i.data["values"][0], i)
+
+    async def click(self, a, i):
+        vc, r = room_for(i, self.cid)
+        authorize(i, vc, r, a)
+        if a in FIELDS:
+            until = rename_window(r, time.time())
+            require(a != "Rename" or not until, f"Rename available <t:{until}:R>.")
+            return await i.response.send_modal(RoomModal(self.cid, a, r["cfg"], i.guild))
+        if a == "Lists":
+            await i.response.defer()
+            p = await asyncio.to_thread(profile, vc.guild.id, r["owner_id"])
+            view = SavedAccess(vc, r, p)
+            return await i.edit_original_response(content=view.text, view=view)
+        if a == "RTC region":
+            view = SafeView(timeout=90)
+            item = discord.ui.Select(
+                placeholder="Choose a region", options=[discord.SelectOption(label=x) for x in REGIONS]
+            )
+
+            async def submit(j):
+                await run_action(j, self.cid, a, j.data["values"][0], replace=True)
+
+            item.callback = submit
+            view.add_item(item)
+            return await i.response.edit_message(content="**Voice region**", view=view)
+        if a in ("Clear bans", "Reset profile", "Delete room"):
+            return await confirm_room(i, self.cid, a, a + "?")
+        await run_action(i, self.cid, a, replace=True, keep="settings")
 
 
 class KnockView(SafeView):
@@ -4829,8 +5139,11 @@ class KnockView(SafeView):
         await run_action(i, i.channel_id, a)
 
 
-async def run_action(i, cid, a, value=None):
-    await i.response.defer(ephemeral=True, thinking=True)
+async def run_action(i, cid, a, value=None, *, replace=False, keep=None):
+    if replace:
+        await i.response.defer()
+    else:
+        await i.response.defer(ephemeral=True, thinking=True)
     cooldown(("input", cid, i.user.id), 0.7)
     async with vc_lock(cid):
         vc, r = room_for(i, cid)
@@ -4838,7 +5151,23 @@ async def run_action(i, cid, a, value=None):
         result = await change(i, vc, r, a, value)
         if cid in TEMP_VOICE_CACHE and a not in ("Knock", "Call mod", "Watch Together"):
             queue_refresh(cid)
-    await i.followup.send(result or "Saved.", ephemeral=True)
+    if replace:
+        if keep == "panel":
+            return await i.edit_original_response(embed=panel(r, vc), view=VoiceControlView(cid, r, True))
+        if keep == "limit":
+            return await i.edit_original_response(content=limit_text(r))
+        if keep == "settings":
+            return await i.edit_original_response(
+                content=result or f"**Room settings** · {a} updated", view=RoomSettings(vc, r, i.user)
+            )
+        return await i.edit_original_response(content=result or f"{a} completed.", view=None)
+    if a in ("Hide / Show", "Lock / Unlock"):
+        result = (
+            ("Room hidden." if r["cfg"]["hidden"] else "Room visible.")
+            if a == "Hide / Show"
+            else ("Room locked." if r["cfg"]["locked"] else "Room unlocked.")
+        )
+    await i.followup.send(result or f"{a} saved.", ephemeral=True)
 
 
 def toggle(items, uid):
@@ -4926,7 +5255,10 @@ async def change(i, vc, r, a, v):
     acl = False
     result = ""
     if a in PEOPLE:
-        target = g.get_member(v.id) or await g.fetch_member(v.id)
+        if a in IN_ROOM and not request:
+            target = current_target(vc, r, i.user, v.id)
+        else:
+            target = g.get_member(v.id) or await g.fetch_member(v.id)
         u = target.id
         require(not target.bot and u not in (uid, r["owner_id"]), "Invalid target.")
         require(not staff(target) or a in ("Permit", "Trusted ±", "Transfer", "Co-owner ±"), "Protected staff.")
@@ -4934,8 +5266,10 @@ async def change(i, vc, r, a, v):
         if a == "Transfer":
             await transfer(vc, r, u)
             return "Transferred."
-        if a in ("Kick", "Mute"):
-            require(here(target, cid), "Member is outside the room.")
+        if a == "Mute":
+            require(u not in r["muted"], "Already muted.")
+        if a == "Unmute":
+            require(u in r["muted"], "Already unmuted.")
         acl = a != "Kick"
         if a == "Kick":
             kick = True
@@ -4969,16 +5303,36 @@ async def change(i, vc, r, a, v):
                 result = "Co-owner added." if enabled else "Co-owner removed."
             else:
                 result = "Trusted friend added." if toggle(p["trusted"], u) else "Trusted friend removed."
+        if not result:
+            verb = {
+                "Mute": "Muted",
+                "Unmute": "Unmuted",
+                "Kick": "Kicked",
+                "Ban": "Banned",
+                "Permit": "Granted access to",
+            }.get(a, a)
+            result = f"{verb} <@{u}>."
+    elif a == "Remove entry":
+        key, entry_id = v
+        require(key in LIST_FIELDS.values(), "Unknown list.")
+        entries = (p if key in p else r)[key]
+        require(entry_id in entries, "This entry has already been removed.")
+        entries.remove(entry_id)
+        acl = True
+        result = f"Removed <@{entry_id}> from the list."
     elif a == "Clear bans":
         r["bans"] = []
         acl = True
     elif a == "Mute all ±":
         ids = {m.id for m in vc.members if not m.bot and not staff(m) and m.id != uid}
+        require(ids, "Nobody else to mute.")
         muted = set(r["muted"])
         r["muted"] = list(muted - ids if ids <= muted else muted | ids)
+        result = "Everyone unmuted." if ids <= muted else "Everyone muted."
         acl = True
     elif a in MEDIA:
         cfg[MEDIA[a]] = not cfg[MEDIA[a]]
+        result = f"{a} is now {'on' if cfg[MEDIA[a]] else 'off'}."
     elif a in ("Lock / Unlock", "Hide / Show"):
         k = "locked" if a.startswith("Lock") else "hidden"
         cfg[k] = not cfg[k]
@@ -5028,6 +5382,11 @@ async def change(i, vc, r, a, v):
         require(not until, f"Rename available <t:{until}:R>.")
         r["renames"] = (r["renames"] + [time.time()])[-2:]
         r["last_renamed_at"] = now
+    if a in IN_ROOM and not request:
+        current_target(vc, r, i.user, target.id)
+    if a == "Kick":
+        await target.move_to(None, reason=f"JTC kick by {uid}")
+        kick = False
     if edits:
         if "name" in edits:
             # Reserve before HTTP so a timeout or crash cannot bypass the rolling limit.
@@ -5062,7 +5421,7 @@ async def vc_cmd(interaction: discord.Interaction, knock: Optional[discord.Voice
         return await run_action(interaction, knock.id, "Knock")
     state = interaction.user.voice
     vc, r = room_for(interaction, state.channel.id if state and state.channel else 0)
-    await interaction.response.send_message(embed=panel(r), view=VoiceControlView(vc.id, r, True), ephemeral=True)
+    await interaction.response.send_message(embed=panel(r, vc), view=VoiceControlView(vc.id, r, True), ephemeral=True)
 
 
 async def staff_check(i):

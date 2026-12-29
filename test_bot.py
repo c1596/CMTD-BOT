@@ -265,7 +265,80 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             cmd.to_dict(b.bot.tree)
         for a in b.FIELDS:
             b.RoomModal(92, a, self.r["cfg"], self.g).to_components()
-        self.assertEqual(len(b.VoiceControlView().to_components()), 5)
+        self.assertEqual(len(b.VoiceControlView().to_components()), 4)
+        view = b.VoiceControlView(92, self.r)
+        self.assertEqual([len(x["components"]) for x in view.to_components()], [3, 3, 3])
+        self.assertEqual(len(b.RoomSettings(self.vc, self.r, self.i.user).to_components()), 5)
+        self.assertEqual(b.panel(self.r, self.vc).fields[0].value, "11 / ∞")
+        self.r["absent"] = int(time.time()) - 80
+        self.assertEqual(len(b.VoiceControlView(92, self.r).to_components()), 4)
+
+    async def test_member_picker_and_stale_target(self):
+        self.users[12].bot = True
+        self.users[13].voice = None
+        self.vc.members = [self.users[n] for n in (10, 11, 12, 13)]
+        self.vc.voice_states = {10: 1, 11: 1, 12: 1}
+        await b.VoiceControlView(92, self.r).click("Members", self.i)
+        roster = self.i.response.send_message.await_args.kwargs["view"]
+        self.assertEqual(roster.ids, {11})
+        self.assertEqual(roster.to_components()[0]["components"][0]["type"], 3)
+        self.i.data = {"values": ["11"]}
+        self.i.edit_original_response = AsyncMock()
+        await roster.pick(self.i)
+        controls = self.i.edit_original_response.await_args.kwargs["view"]
+        self.assertIn("Kick", [getattr(x, "label", None) for x in controls.children])
+        self.users[11].voice = NS(channel=NS(id=88))
+        for action in b.IN_ROOM:
+            with self.assertRaises(b.RoomError):
+                await self.act(action, self.users[11])
+        self.users[11].move_to.assert_not_awaited()
+        self.vc.edit.assert_not_awaited()
+
+    async def test_room_pages(self):
+        for uid in range(100, 160):
+            self.users[uid] = Person(self.g, uid, self.vc)
+        self.vc.members = list(self.users.values())
+        self.vc.voice_states = {u: 1 for u in self.users}
+        pages = [b.RoomPeople(self.vc, self.r, self.i.user, n) for n in range(3)]
+        self.assertEqual([len(v.ids) for v in pages], [25, 25, 20])
+        self.assertEqual(set.union(*(v.ids for v in pages)), set(self.users) - {10})
+        self.vc.members = [self.i.user]
+        self.assertFalse(b.RoomPeople(self.vc, self.r, self.i.user).ids)
+
+    async def test_room_helper_controls(self):
+        self.r["co"] = [11, 12]
+        self.users[13].roles = [NS(id=77)]
+        view = b.RoomPeople(self.vc, self.r, self.users[11], selected=14)
+        self.assertFalse(view.ids & {10, 11, 12, 13})
+        labels = {getattr(x, "label", None) for x in view.children}
+        self.assertTrue({"Kick", "Mute"} <= labels)
+        self.assertFalse({"Ban", "Transfer", "Block forever"} & labels)
+
+    async def test_saved_list_removal_and_invite(self):
+        m = self.users[12]
+        m.name = "example"
+        await self.act("Trusted ±", m)
+        m.voice = None
+        view = b.SavedAccess(self.vc, self.r, b.profile(17, 10), "Trusted")
+        self.assertEqual(view.ids, [12])
+        await self.act("Remove entry", ("trusted", 12))
+        self.assertEqual(b.profile(17, 10)["trusted"], [])
+        await self.act("Permit", m)
+        self.assertIn(12, self.r["permit"])
+        await b.VoiceControlView(92, self.r).click("Permit", self.i)
+        view = self.i.response.send_message.await_args.kwargs["view"]
+        self.assertIsInstance(view.children[0], discord.ui.UserSelect)
+
+    async def test_member_button_mute(self):
+        self.i.edit_original_response = AsyncMock()
+        controls = b.RoomPeople(self.vc, self.r, self.i.user, selected=11)
+        mute = next(x for x in controls.children if getattr(x, "label", None) == "Mute")
+        with patch.object(b,"queue_refresh"):
+            await mute.callback(self.i)
+        self.assertIn(11,b.TEMP_VOICE_CACHE[92]["muted"])
+        self.i.edit_original_response.assert_awaited_once()
+        self.i.followup.send.assert_not_awaited()
+
 
     async def test_poll_deadline(self):
         b.sql("INSERT OR REPLACE INTO polls(message_id,options_packed,ends_at) VALUES(21,?,1)", ("a\nb",))
