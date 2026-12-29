@@ -308,6 +308,69 @@ class Checks(unittest.IsolatedAsyncioTestCase):
                 checked += 1
         self.assertGreater(checked, 60)
 
+    async def test_admin_settings_reload(self):
+        gid = 9123
+        await asyncio.gather(
+            b.save_voice_option(gid, "roles", [123]),
+            b.save_voice_option(gid, "channel", 234),
+            b.save_voice_option(gid, "words", b.parse_voice_words("New WORD, example\nEXAMPLE")),
+        )
+        b.VOICE_OPTIONS.clear()
+        await asyncio.to_thread(b.warm_settings)
+        self.assertEqual(b.voice_staff_roles(gid), [123])
+        self.assertEqual(b.voice_alert_channel(gid), 234)
+        self.assertEqual(b.voice_words(gid), ["newword", "example"])
+        with self.assertRaises(b.RoomError):
+            b.clean_voice("New_word", gid=gid)
+        self.assertEqual(b.clean_voice("New_word", gid=9124), "New_word")
+        await b.save_voice_option(gid, "channel", None)
+        await b.save_voice_option(gid, "roles", [])
+        await b.save_voice_option(gid, "words", [])
+        b.load_voice_options()
+        self.assertIsNone(b.voice_alert_channel(gid))
+        self.assertFalse(b.voice_staff_roles(gid))
+        self.assertFalse(b.voice_words(gid))
+
+    async def test_admin_panel(self):
+        self.g.id = 3456
+        self.g.get_role.return_value = None
+        self.i.edit_original_response = AsyncMock()
+        setup = b.TempVoiceSetupView(self.g.id)
+        self.assertLessEqual(len(setup.to_components()), 5)
+        view = b.VoiceAdminView(self.g)
+        with self.assertRaises(b.RoomError):
+            await view.interaction_check(self.i)
+        self.i.user.guild_permissions.administrator = True
+        self.assertTrue(await view.interaction_check(self.i))
+        self.assertEqual(len(view.to_components()), 4)
+        await setup.staff_settings.callback(self.i)
+        self.i.response.edit_message.assert_awaited_once()
+        with self.assertRaises(b.RoomError):
+            await b.save_voice_option(self.g.id, "roles", [self.g.id])
+        await view.disable_alerts.callback(self.i)
+        self.i.edit_original_response.assert_awaited_once()
+        modal = b.VoiceWordsModal(self.g.id)
+        self.i.user.guild_permissions.administrator = False
+        with self.assertRaises(b.RoomError):
+            await modal.on_submit(self.i)
+
+    async def test_staff_access_update(self):
+        self.g.id = 6712
+        self.r["guild_id"] = self.g.id
+        b.TEMP_VOICE_CACHE[92] = self.r
+        b.RESTORED.add(92)
+        role = MagicMock(spec=discord.Role)
+        role.id = 987
+        self.g.get_role.return_value = role
+        self.i.user.roles = [role]
+        await b.save_voice_option(self.g.id, "roles", [role.id])
+        self.assertNotIn(92, b.RESTORED)
+        self.assertTrue(b.staff(self.i.user))
+        self.assertTrue(b.access(self.g,self.r,b.profile(self.g.id,10))[role].connect)
+        self.assertEqual(len(b.VoiceAdminView(self.g).roles.default_values), 1)
+        await b.save_voice_option(self.g.id, "roles", [])
+        self.assertFalse(b.staff(self.i.user))
+
     def test_regressions(self):
         for value in ("-10", "1e999", "inf", "NaN", "9" * 500):
             self.assertIsNone(b.parse_numeric_value(value))

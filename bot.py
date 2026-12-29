@@ -2228,7 +2228,7 @@ class SafeModal(discord.ui.Modal):
 def safe_role(role,actor=None):
     if not role or not role.is_assignable() or is_staff_or_bot_role(role.guild,role):
         return False
-    if role.permissions.manage_roles or role.permissions.manage_guild or role.id in STAFF_ROLES or role.permissions.manage_webhooks:
+    if role.permissions.manage_roles or role.permissions.manage_guild or role.permissions.manage_webhooks:
         return False
     return actor is None or actor.id==role.guild.owner_id or actor.top_role>role
 
@@ -3127,6 +3127,7 @@ async def check_and_sync_member_clan_tag(member: discord.Member, settings: Dict[
 # 7. Bot Client Initialization & Persistent Views Setup
 # -------------------------------------------------------------
 def warm_settings():
+    load_voice_options()
     for gid, in sql("SELECT guild_id FROM guild_settings"):
         get_guild_settings(gid)
 
@@ -3244,7 +3245,7 @@ def decode_perm_bool(code: int) -> Optional[bool]:
 
 
 def is_staff_or_bot_role(guild: discord.Guild, role: discord.Role) -> bool:
-    if role.managed or role.id in STAFF_ROLES:
+    if role.managed or role.id in voice_staff_roles(guild.id):
         return True
     if guild.me and role in guild.me.roles:
         return True
@@ -4119,9 +4120,67 @@ from copy import deepcopy
 
 STAFF_ROLES = {int(x) for x in os.getenv("VC_STAFF_ROLE_IDS", "").split(",") if x.strip().isdecimal()}
 STAFF_CHANNEL = int(os.getenv("VC_STAFF_CHANNEL_ID") or 0)
-WORDS = ("nigger", "faggot", "хуй", "пизд", "ебан", "бля", "сука") + tuple(
-    x.strip().casefold() for x in os.getenv("VC_BLOCKED_WORDS", "").split(",") if x.strip()
-)
+BASE_WORDS = ("nigger", "faggot", "хуй", "пизд", "ебан", "бля", "сука")
+VOICE_OPTIONS = {}
+
+
+def word_key(text):
+    text = unicodedata.normalize("NFKC", text).casefold().replace("ё", "е")
+    return re.sub(r"[\s_*~|\x60\\]+", "", text)
+
+
+def parse_voice_words(text):
+    return list(dict.fromkeys(key for entry in re.split(r"[\n,;]+", text) if (key := word_key(entry))))
+
+
+ENV_WORDS = parse_voice_words(os.getenv("VC_BLOCKED_WORDS", ""))
+
+
+def voice_staff_roles(gid):
+    return VOICE_OPTIONS.get(gid, {}).get("roles", STAFF_ROLES)
+
+
+def voice_alert_channel(gid):
+    options = VOICE_OPTIONS.get(gid, {})
+    if "channel" in options:
+        return options["channel"]
+    return STAFF_CHANNEL or get_guild_settings(gid).get("antiscam_log_channel_id")
+
+
+def voice_words(gid):
+    return VOICE_OPTIONS.get(gid, {}).get("words", ENV_WORDS)
+
+
+def load_voice_options():
+    rows = sql("SELECT key, data FROM vc_state WHERE key GLOB 'admin:*'")
+    VOICE_OPTIONS.clear()
+    VOICE_OPTIONS.update({int(k.split(":")[1]): json.loads(data) for k, data in rows})
+
+
+def write_voice_option(gid, field, value):
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        key = f"admin:{gid}"
+        options = kv(db, key, {})
+        options[field] = value
+        put(db, key, options)
+    return options
+
+
+async def save_voice_option(gid, field, value):
+    async with vc_lock(("admin", gid)):
+        if field == "roles":
+            require(gid not in value and len(value) <= 25, "Select up to 25 staff roles, excluding @everyone.")
+            require(gid not in LOCKDOWN_IN_PROGRESS and not await asyncio.to_thread(is_lockdown_active, gid),
+                    "Change roles after the server lockdown ends.")
+        options = await asyncio.to_thread(write_voice_option, gid, field, value)
+        VOICE_OPTIONS[gid] = options
+        if field == "roles":
+            for cid, room in list(TEMP_VOICE_CACHE.items()):
+                if room["guild_id"] == gid:
+                    RESTORED.discard(cid)
+
+
 GRACE = 75
 MEDIA = {
     "Soundboard": "use_soundboard",
@@ -4175,7 +4234,7 @@ def require(ok, msg="Only the room owner can do this."):
         raise RoomError(msg)
 
 
-def clean_voice(text, limit=100, optional=False):
+def clean_voice(text, limit=100, optional=False, *, gid=None):
     s = unicodedata.normalize("NFKC", text)
     require(
         not any(
@@ -4187,12 +4246,13 @@ def clean_voice(text, limit=100, optional=False):
         "Invisible characters are not allowed.",
     )
     s = s.strip()
-    flat = re.sub(r"[\s_*~|\x60\\]+", "", s.casefold()).replace("ё", "е")
+    flat = word_key(s)
     require(
         (optional or s)
         and len(s) <= limit
         and not re.search(r"@(?:here|everyone)|discord(?:app)?(?:\.gg|\.com/invite|\.me|\.io|\.invite)", flat)
-        and not any(w in flat for w in WORDS),
+        and not any(w in flat for w in BASE_WORDS)
+        and not any(w in flat for w in voice_words(gid)),
         "Invalid name or status. Remove links, mentions or blocked words.",
     )
     return s
@@ -4214,7 +4274,7 @@ def staff(m):
     return (
         m.id in (BOT_OWNER_ID, m.guild.owner_id)
         or m.guild_permissions.administrator
-        or any(role.id != m.guild.id and role.id in STAFF_ROLES for role in m.roles)
+        or any(role.id != m.guild.id and role.id in voice_staff_roles(m.guild.id) for role in m.roles)
     )
 
 
@@ -4332,7 +4392,7 @@ def access(g, r, p):
         setattr(everyone, flag, None if cfg[flag] else False)
     out = {g.default_role: everyone}
     allow = discord.PermissionOverwrite(view_channel=True, connect=True)
-    for rid in STAFF_ROLES:
+    for rid in voice_staff_roles(g.id):
         role = g.get_role(rid)
         if role and role != g.default_role:
             out[role] = allow
@@ -4449,11 +4509,11 @@ async def handle_join_to_create(member, trigger):
                 p = await asyncio.to_thread(profile, g.id, uid)
                 cfg = p["settings"].copy()
                 try:
-                    cfg["name"] = clean_voice(cfg["name"] or f"🔊 {member.display_name}'s Room")
+                    cfg["name"] = clean_voice(cfg["name"] or f"🔊 {member.display_name}'s Room", gid=g.id)
                 except RoomError:
                     cfg["name"] = "Voice Room"
                 try:
-                    cfg["status"] = clean_voice(cfg["status"], 500, True)
+                    cfg["status"] = clean_voice(cfg["status"], 500, True, gid=g.id)
                 except RoomError:
                     cfg["status"] = ""
                 cfg["bitrate"] = min(cfg["bitrate"], int(g.bitrate_limit))
@@ -4794,7 +4854,7 @@ async def change(i, vc, r, a, v):
     now = int(time.time())
     cfg = r["cfg"]
     if a == "Call mod":
-        ch = g.get_channel(STAFF_CHANNEL or get_guild_settings(g.id).get("antiscam_log_channel_id"))
+        ch = g.get_channel(voice_alert_channel(g.id))
         require(ch, "Staff channel not configured.")
         require(now >= r["alert"], f"Try again <t:{r['alert']}:R>.")
         cooldown(("alert", g.id, uid), 300)
@@ -4923,9 +4983,9 @@ async def change(i, vc, r, a, v):
         k = "locked" if a.startswith("Lock") else "hidden"
         cfg[k] = not cfg[k]
     elif a == "Rename":
-        cfg["name"] = clean_voice(v)
+        cfg["name"] = clean_voice(v, gid=g.id)
     elif a == "Set status":
-        cfg["status"] = clean_voice(v, 500, True)
+        cfg["status"] = clean_voice(v, 500, True, gid=g.id)
     elif a in ("Slowmode", "Limit", "Bitrate"):
         key, lo, hi = {
             "Slowmode": ("slow", 0, 21600),
@@ -4947,8 +5007,8 @@ async def change(i, vc, r, a, v):
         else:
             require(a[-1] in p["slots"], "Empty preset.")
             cfg.update(p["slots"][a[-1]])
-            cfg["name"] = clean_voice(cfg["name"])
-            cfg["status"] = clean_voice(cfg["status"], 500, True)
+            cfg["name"] = clean_voice(cfg["name"], gid=g.id)
+            cfg["status"] = clean_voice(cfg["status"], 500, True, gid=g.id)
             cfg["bitrate"] = min(cfg["bitrate"], int(g.bitrate_limit))
     edits = {
         field: cfg[k]
@@ -6954,7 +7014,116 @@ class ValueSetupView(SafeView):
         await interaction.response.send_modal(ValueUrlModal(self.guild_id, s["value_list_url"]))
 
 
+def check_voice_admin(i, gid):
+    require(i.guild and i.guild.id == gid and i.user.guild_permissions.administrator,
+            "Administrator access required on this server.")
+
+
+def voice_admin_text(g, notice=""):
+    roles = [f"<@&{rid}>" for rid in sorted(voice_staff_roles(g.id)) if rid != g.id and g.get_role(rid)]
+    channel_id = voice_alert_channel(g.id)
+    channel = g.get_channel(channel_id) if channel_id else None
+    destination = channel.mention if channel else "Not configured"
+    return (
+        "**Voice • Staff & Filters**\n"
+        "Selected roles can enter hidden rooms, inspect and close rooms, ban creators and pause creation.\n"
+        "Only select moderators you trust. Server administrators always retain access.\n\n"
+        f"**Staff roles**  {', '.join(roles)[:800] or 'None'}\n"
+        f"**Call mod**  {destination}\n"
+        f"**Extra blocked words**  {len(voice_words(g.id))}\n\n"
+        "Selections save immediately. Selecting roles replaces the previous list.\n"
+        + notice
+    )
+
+
+async def update_voice_admin(i, gid, field, value, notice):
+    check_voice_admin(i, gid)
+    await i.response.defer()
+    await save_voice_option(gid, field, value)
+    await i.edit_original_response(content=voice_admin_text(i.guild, notice), view=VoiceAdminView(i.guild))
+
+
+class VoiceWordsModal(SafeModal, title="Voice • Extra blocked words"):
+    def __init__(self, gid):
+        super().__init__()
+        self.gid = gid
+        self.words = discord.ui.TextInput(
+            label="Comma or new line • blank clears the list",
+            style=discord.TextStyle.paragraph, required=False, max_length=4000,
+            default="\n".join(voice_words(gid))[:4000],
+        )
+        self.add_item(self.words)
+
+    async def on_submit(self, interaction):
+        check_voice_admin(interaction, self.gid)
+        words = parse_voice_words(self.words.value)
+        require(len("\n".join(words)) <= 4000, "Shorten the word list.")
+        await update_voice_admin(interaction, self.gid, "words", words, "Saved. The built-in filter stays active.")
+
+
+class VoiceAdminView(SafeView):
+    def __init__(self, guild):
+        super().__init__(timeout=300)
+        self.gid = guild.id
+        self.roles.default_values = [
+            role for rid in sorted(voice_staff_roles(guild.id))
+            if rid != guild.id and (role := guild.get_role(rid))
+        ][:25]
+        channel_id = voice_alert_channel(guild.id)
+        channel = guild.get_channel(channel_id) if channel_id else None
+        if isinstance(channel, discord.TextChannel):
+            self.channel.default_values = [channel]
+
+    async def interaction_check(self, interaction):
+        check_voice_admin(interaction, self.gid)
+        return True
+
+    @discord.ui.select(cls=discord.ui.RoleSelect, placeholder="Select staff roles", max_values=25, row=0)
+    async def roles(self, interaction, select):
+        roles = [interaction.guild.get_role(x.id) for x in select.values]
+        require(all(r and not r.is_default() and not r.managed for r in roles),
+                "Choose existing staff roles, excluding @everyone and managed roles.")
+        await update_voice_admin(interaction, self.gid, "roles", [r.id for r in roles],
+                                 "Saved. Active room permissions will refresh automatically.")
+
+    @discord.ui.select(cls=discord.ui.ChannelSelect, channel_types=[discord.ChannelType.text],
+                       placeholder="Choose a private moderator channel", row=1)
+    async def channel(self, interaction, select):
+        g = interaction.guild
+        channel = g.get_channel(select.values[0].id)
+        require(isinstance(channel, discord.TextChannel), "Choose an existing text channel.")
+        require(not channel.permissions_for(g.default_role).view_channel,
+                "Choose a private channel hidden from @everyone.")
+        perms = channel.permissions_for(g.me)
+        require(perms.view_channel and perms.send_messages and perms.embed_links,
+                "The bot needs View Channel, Send Messages and Embed Links here.")
+        await update_voice_admin(interaction, self.gid, "channel", channel.id, "Moderator channel saved.")
+
+    @discord.ui.button(label="Blocked words", style=discord.ButtonStyle.primary, row=2)
+    async def edit_words(self, interaction, button):
+        await interaction.response.send_modal(VoiceWordsModal(self.gid))
+
+    @discord.ui.button(label="Clear roles", row=2)
+    async def clear_roles(self, interaction, button):
+        await update_voice_admin(interaction, self.gid, "roles", [], "Additional staff roles cleared.")
+
+    @discord.ui.button(label="Disable alerts", row=2)
+    async def disable_alerts(self, interaction, button):
+        await update_voice_admin(interaction, self.gid, "channel", None, "Moderator alerts disabled.")
+
+    @discord.ui.button(label="Back", row=3)
+    async def back(self, interaction, button):
+        await interaction.response.edit_message(content="**Voice + LFG**", view=TempVoiceSetupView(self.gid))
+
+
 class TempVoiceSetupView(SafeView):
+    @discord.ui.button(label="Staff & Filters", style=discord.ButtonStyle.primary, row=4)
+    async def staff_settings(self, interaction, button):
+        check_voice_admin(interaction, self.guild_id)
+        await interaction.response.edit_message(
+            content=voice_admin_text(interaction.guild), view=VoiceAdminView(interaction.guild)
+        )
+
     def __init__(self, guild_id: int):
         super().__init__(timeout=180)
         self.guild_id = guild_id
@@ -7248,7 +7417,7 @@ class ControlPanelView(SafeView):
             return
         await interaction.response.send_message(
             "🔊 **Private Voice Rooms 2.0 & Squad LFG Setup**\n"
-            "Select the Join-to-Create trigger channel and up to **2 LFG channels** where `📣 Find Squad` cards will be posted:",
+            "Use **Staff & Filters** for roles, alerts and blocked words. Select the trigger and up to **2 LFG channels** where `📣 Find Squad` cards will be posted:",
             view=TempVoiceSetupView(interaction.guild.id),
             ephemeral=True,
         )
@@ -8758,7 +8927,7 @@ async def on_guild_join(guild: discord.Guild):
 @bot.event
 async def on_guild_remove(guild: discord.Guild):
     print(f"[GuildRemove] Removed from {guild.name} (ID: {guild.id})")
-    for cache in (SETTINGS_CACHE,WFL_EMOJI_CACHE,STARBOARD_LOCKS,WFL_BACKOFF_UNTIL,WFL_QUEUES):
+    for cache in (VOICE_OPTIONS,SETTINGS_CACHE,WFL_EMOJI_CACHE,STARBOARD_LOCKS,WFL_BACKOFF_UNTIL,WFL_QUEUES):
         cache.pop(guild.id,None)
     worker = WFL_WORKERS.pop(guild.id,None)
     if worker:
