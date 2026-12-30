@@ -503,6 +503,34 @@ class ValueAnnouncements(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b.import_value_report("hello world"), [])
 
 
+class PrivateUsage(unittest.IsolatedAsyncioTestCase):
+    async def test_report(self):
+        for metric in ("cmd/value", "cmd/value", "created", "trigger", "return"):
+            await b.track_usage(521, 31, metric)
+        await b.track_usage(521, 32, "guest")
+        await b.track_usage(521, b.BOT_OWNER_ID, "guest")
+        await b.track_usage(522, 33, "guest")
+        with patch.object(b.time, "time", return_value=time.time()-8*86400):
+            b.record_usage(521, 34, "guest")
+        report = b.usage_report(521)
+        self.assertIn("**2** commands", report.fields[0].value)
+        self.assertIn("1 command users", report.fields[0].value)
+        self.assertIn("**2** voice users", report.fields[1].value)
+        self.assertIn("1 guest joins", report.fields[1].value)
+        self.assertIn("2 guest joins", report.fields[2].value)
+        self.assertIn("value", report.fields[3].value)
+
+    async def test_owner_only(self):
+        i = NS(guild_id=521, user=NS(id=32), response=AsyncMock(), followup=AsyncMock())
+        await b.stats_cmd.callback(i)
+        i.followup.send.assert_not_awaited()
+        self.assertTrue(i.response.send_message.await_args.kwargs["ephemeral"])
+        i.user.id = b.BOT_OWNER_ID
+        await b.stats_cmd.callback(i)
+        self.assertEqual(len(i.followup.send.await_args.kwargs["embeds"]), 2)
+        self.assertTrue(i.followup.send.await_args.kwargs["ephemeral"])
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

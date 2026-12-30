@@ -6,6 +6,8 @@ import html as html_lib
 import time
 import asyncio
 import sqlite3
+import hashlib
+import secrets
 
 from datetime import datetime, timezone, timedelta
 from typing import Optional, Dict, Any, List, Tuple, Set, Union
@@ -145,6 +147,9 @@ def check_and_update_schema():
 def init_db():
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""CREATE TABLE IF NOT EXISTS usage_daily (
+            day INTEGER, guild INTEGER, metric TEXT, visitor TEXT, hits INTEGER NOT NULL,
+            PRIMARY KEY(day, guild, metric, visitor))""")
         c = conn.cursor()
         c.execute(
             """
@@ -533,6 +538,11 @@ def init_db():
         c.execute("CREATE INDEX IF NOT EXISTS lfg_by_voice ON lfg_posts(voice_channel_id)")
         c.execute("CREATE INDEX IF NOT EXISTS poll_due ON polls(is_closed,ends_at)")
         c.execute("CREATE INDEX IF NOT EXISTS event_due ON scheduled_events(started,start_ts)")
+        conn.execute("INSERT OR IGNORE INTO bot_meta(meta_key,meta_value) VALUES('usage_key',?)",
+                     (secrets.token_hex(32),))
+        conn.execute("INSERT OR IGNORE INTO bot_meta(meta_key,meta_value) VALUES('usage_start',?)",
+                     (str(int(time.time())),))
+        conn.execute("DELETE FROM usage_daily WHERE day < ?", (int(time.time() // 86400)-29,))
         conn.commit()
     print(f"[Database] Ready (WAL Mode) at: {DB_PATH}")
 
@@ -4660,6 +4670,7 @@ async def handle_join_to_create(member, trigger):
                     except Exception:
                         await retire(g, vc.id, vc)
                         raise
+                    await track_usage(g.id, uid, "created")
                     if cfg["slow"]:
                         await vc.edit(slowmode_delay=cfg["slow"])
                     if cfg["status"]:
@@ -8792,6 +8803,58 @@ async def reaction_role_require_cmd(interaction: discord.Interaction, message: s
     )
 
 
+def record_usage(gid, uid, metric):
+    day = int(time.time() // 86400)
+    with get_db() as db:
+        key = db.execute("SELECT meta_value FROM bot_meta WHERE meta_key='usage_key'").fetchone()[0]
+        visitor = hashlib.blake2b(f"{gid}/{uid}".encode(), key=bytes.fromhex(key), digest_size=16).hexdigest()
+        db.execute("""INSERT INTO usage_daily VALUES(?,?,?,?,1)
+                      ON CONFLICT(day,guild,metric,visitor) DO UPDATE SET hits=hits+1""",
+                   (day, gid, metric, visitor))
+        db.execute("DELETE FROM usage_daily WHERE day < ?", (day-29,))
+
+
+async def track_usage(gid, uid, metric):
+    if uid == BOT_OWNER_ID:
+        return
+    try:
+        await asyncio.to_thread(record_usage, gid, uid, metric)
+    except sqlite3.Error as exc:
+        print(f"[Usage] Write failed ({type(exc).__name__})")
+
+
+@bot.listen()
+async def on_app_command_completion(interaction, command):
+    if interaction.guild_id and not interaction.user.bot:
+        await track_usage(interaction.guild_id, interaction.user.id, "cmd/" + command.qualified_name)
+
+
+def usage_report(gid):
+    day = int(time.time() // 86400)
+    start = int(get_bot_meta("usage_start"))
+    embed = discord.Embed(title="Private usage • This server", color=0x5865F2,
+                          description=f"Tracking since <t:{start}:f>\nCounts include repeat visits. Owner excluded.")
+    with get_db() as db:
+        for days, label in ((1, "Today"), (7, "7 days"), (30, "30 days")):
+            params = (gid, day-days+1, day)
+            counts = dict(db.execute("""SELECT metric, sum(hits) FROM usage_daily
+                WHERE guild=? AND day BETWEEN ? AND ? GROUP BY metric ORDER BY sum(hits) DESC, metric""", params))
+            users, speakers = db.execute("""SELECT count(DISTINCT CASE WHEN metric LIKE 'cmd/%' THEN visitor END),
+                count(DISTINCT CASE WHEN metric IN ('created','guest','return') THEN visitor END)
+                FROM usage_daily WHERE guild=? AND day BETWEEN ? AND ?""", params).fetchone()
+            cmds = [(k[4:], v) for k,v in counts.items() if k.startswith("cmd/")]
+            embed.add_field(name=label, value=(
+                f"**{sum(v for _,v in cmds):,}** commands\n{users:,} command users\n\n"
+                f"**{speakers:,}** voice users\n{counts.get('trigger',0):,} lobby entries\n"
+                f"{counts.get('created',0):,} rooms created\n{counts.get('guest',0):,} guest joins\n"
+                f"{counts.get('return',0):,} host returns"))
+            if days == 30:
+                top = "\n".join(f"{name}  ·  **{n:,}**" for name,n in cmds[:5])
+                embed.add_field(name="Top commands • 30 days", value=top or "No commands recorded yet.", inline=False)
+    embed.set_footer(text="UTC calendar days • Unique users per period • No message content")
+    return embed
+
+
 @bot.tree.command(name="stats", description="View bot performance, cache health, and server metrics")
 async def stats_cmd(interaction: discord.Interaction):
     uptime_sec = int(time.time() - START_TIME)
@@ -8818,6 +8881,10 @@ async def stats_cmd(interaction: discord.Interaction):
     embed.add_field(name="🔊 Temp Voices / 📣 LFG", value=f"`{len(TEMP_VOICE_CACHE)}` / `{active_lfgs}`", inline=True)
     embed.add_field(name="🌟 Showcased Ideas", value=f"`{total_ideas}`", inline=True)
     embed.add_field(name="📊 Active Polls", value=f"`{active_polls}`", inline=True)
+    if interaction.user.id == BOT_OWNER_ID and interaction.guild_id:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        report = await asyncio.to_thread(usage_report, interaction.guild_id)
+        return await interaction.followup.send(embeds=[embed, report], ephemeral=True)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
@@ -9357,6 +9424,7 @@ async def on_ready():
 
     if bot.get_guild(1553056911023153202):
         await asyncio.to_thread(apply_dec29_report)
+        print("[Usage] Private stats ready")
     current_sig = compute_command_tree_signature()
     saved_sig = await asyncio.to_thread(get_bot_meta,"command_tree_sig")
     if current_sig != saved_sig and bot.guilds:
@@ -9412,11 +9480,17 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     if member.bot or before.channel==after.channel:
         return
     g = member.guild
+    if after.channel:
+        room = TEMP_VOICE_CACHE.get(after.channel.id)
+        if room and room["owner_id"] != member.id:
+            await track_usage(g.id, member.id, "guest")
+        elif room and (not before.channel or before.channel.id != get_guild_settings(g.id).get("jtc_channel_id")):
+            await track_usage(g.id, member.id, "return")
     for ch,action in ((before.channel,"Left"),(after.channel,"Joined")):
         if ch and ch.id in TEMP_VOICE_CACHE:
             await reconcile(g,ch.id,f"{action} <@{member.id}>")
     if after.channel and after.channel.id==get_guild_settings(g.id).get("jtc_channel_id"):
-        await handle_join_to_create(member,after.channel)
+        await asyncio.gather(handle_join_to_create(member,after.channel), track_usage(g.id, member.id, "trigger"))
 
 
 @bot.event
