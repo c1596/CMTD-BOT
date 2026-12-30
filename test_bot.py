@@ -247,16 +247,19 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.r["cfg"]["locked"] = True
         self.i.user = self.users[11]
         self.i.user.voice = None
+        self.i.edit_original_response=AsyncMock()
         await self.act("Knock")
+        self.i = NS(**vars(self.i))
         self.i.user = self.users[10]
         self.i.message = NS(id=88, edit=AsyncMock())
         await self.act("Accept")
         self.assertIn(11, self.r["permit"])
+        self.i.edit_original_response.assert_awaited_once()
         with self.assertRaises(b.RoomError):
             await self.act("Accept")
 
     async def test_views(self):
-        with patch.object(b.voice_sweep, "start"), patch.object(b.background_scheduler, "start"):
+        with patch.object(b.price_alerts, "start"), patch.object(b.voice_sweep, "start"), patch.object(b.background_scheduler, "start"):
             await b.bot.setup_hook()
         self.assertGreaterEqual(len(b.bot.persistent_views), 7)
         keys = [x.custom_id for v in b.bot.persistent_views for x in v.children if x.custom_id]
@@ -265,13 +268,13 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             cmd.to_dict(b.bot.tree)
         for a in b.FIELDS:
             b.RoomModal(92, a, self.r["cfg"], self.g).to_components()
-        self.assertEqual(len(b.VoiceControlView().to_components()), 4)
+        self.assertEqual(len(b.VoiceControlView().to_components()), 2)
         view = b.VoiceControlView(92, self.r)
-        self.assertEqual([len(x["components"]) for x in view.to_components()], [3, 3, 3])
+        self.assertEqual([len(x["components"]) for x in view.to_components()], [3, 2])
         self.assertEqual(len(b.RoomSettings(self.vc, self.r, self.i.user).to_components()), 5)
         self.assertEqual(b.panel(self.r, self.vc).fields[0].value, "11 / ∞")
         self.r["absent"] = int(time.time()) - 80
-        self.assertEqual(len(b.VoiceControlView(92, self.r).to_components()), 4)
+        self.assertEqual([len(x["components"]) for x in b.VoiceControlView(92,self.r).to_components()], [3,3])
 
     async def test_member_picker_and_stale_target(self):
         self.users[12].bot = True
@@ -483,6 +486,166 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         for k in range(75):
             b.record(self.r, str(k))
         self.assertEqual(len(self.r["log"]), 60)
+
+    def test_guest_handoff(self):
+        self.r.update(arrival_order=[13, 11, 14], absent=100)
+        self.assertEqual(b.next_owner(self.r, {11, 13, 14}, 200), 0)
+        with patch.dict(b.VOICE_OPTIONS, {17: {"tools": {"fallback_host": True}}}):
+            self.assertEqual(b.next_owner(self.r, {11, 13, 14}, 200), 13)
+            self.r["co"] = [14]
+            self.assertEqual(b.next_owner(self.r, {11, 13, 14}, 200), 14)
+
+    async def test_quick_room_controls(self):
+        self.i.edit_original_response = AsyncMock()
+        view = b.QuickRoom(self.vc, self.r, self.i.user)
+        self.assertIn("Duo · 2", [getattr(v, "label", None) for v in view.children])
+        guest = b.QuickRoom(self.vc, self.r, self.users[11])
+        self.assertEqual([v.label for v in guest.children], ["Watch Together", "Report"])
+        with patch.object(b, "queue_refresh"):
+            await view.children[0].callback(self.i)
+        self.assertEqual(b.TEMP_VOICE_CACHE[92]["cfg"]["limit"], 2)
+        with patch.dict(
+            b.VOICE_OPTIONS,
+            {17: {"tools": {"themes": False, "quick": False, "ghost": False, "friends": False}}},
+        ):
+            self.assertEqual(len(b.QuickRoom(self.vc, self.r, self.i.user).children), 4)
+            with self.assertRaises(b.RoomError):
+                await self.act("Hide / Show")
+            with self.assertRaises(b.RoomError):
+                await self.act("Trusted ±", self.users[11])
+
+    async def test_squad_privacy(self):
+        self.vc.permissions_for.return_value.view_channel = True
+        self.vc.permissions_for.return_value.connect = True
+        self.vc.voice_states = {}
+        self.i.user.voice = None
+        builder = b.LfgBuilderView(self.vc, self.r, [NS(id=55, name="lfg"), NS(id=56, name="squads")])
+        self.assertEqual(len(builder.to_components()), 5)
+        b.TEMP_VOICE_CACHE[92]["cfg"]["hidden"] = True
+        with self.assertRaises(b.RoomError):
+            await b.join_squad(self.i, 92)
+        b.TEMP_VOICE_CACHE[92]["cfg"]["hidden"] = False
+        await b.join_squad(self.i, 92)
+        self.i.response.send_message.assert_awaited_once()
+        self.assertIn((92, 10), b.LFG_INTEREST)
+        self.vc.user_limit = 1
+        self.vc.voice_states = {11: 1}
+        self.assertFalse(b.valid_squad(self.g, self.i.user, 92))
+        self.assertTrue(b.SquadLink(True, True).children[0].disabled)
+        self.assertEqual(b.SquadLink(True).children[0].label, "Request to join")
+
+    async def test_guest_lifetime(self):
+        b.sql("DELETE FROM usage_daily WHERE guild=17")
+        self.r.update(tracked_host=10, created_at=int(time.time()) - 600)
+        await b.save_room(self.r)
+        with patch.object(b, "queue_refresh"):
+            await b.reconcile(self.g, 92, "Joined", guest=True)
+        self.assertTrue(b.TEMP_VOICE_CACHE[92]["had_guest"])
+        await b.retire(self.g, 92)
+        self.assertIn("100% with guests", b.usage_report(17).fields[4].value)
+
+    async def test_publish_squad(self):
+        ch = MagicMock(spec=discord.TextChannel)
+        ch.id, ch.name = 55, "squads"
+        ch.send = AsyncMock(return_value=NS(id=813, jump_url="https://discord.com"))
+        builder = b.LfgBuilderView(self.vc, self.r, [ch])
+        builder.seats = "12"
+        with (
+            patch.dict(b.LFG_POST_COOLDOWNS, {}, clear=True),
+            patch.object(b, "queue_refresh"),
+            patch.object(b, "get_guild_settings", return_value={"lfg_channel_1_id": 55}),
+            patch.object(b, "update_voice_channel_status_text"),
+        ):
+            await builder.publish_lfg(self.i, "Need support")
+            ch.send.assert_awaited_once()
+            self.assertIn("11/12", ch.send.await_args.kwargs["embed"].description)
+            self.assertIn("Need support", ch.send.await_args.kwargs["embed"].description)
+            self.assertEqual(b.sql("SELECT voice_channel_id FROM lfg_posts WHERE message_id=813"), [(92,)])
+            await self.act("Hide / Show")
+            self.assertFalse(b.sql("SELECT voice_channel_id FROM lfg_posts WHERE message_id=813"))
+
+
+class SuiteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tools_admin(self):
+        gid = 751
+        self.assertEqual(len(b.DefaultsModal(gid).to_components()), 5)
+        self.assertEqual(len(b.ToolsAdmin(gid).to_components()), 3)
+        self.assertEqual(b.list_setting("Duo, Chill, Duo"), ["Duo", "Chill"])
+        for bad in ("", "@everyone", "a" * 33):
+            with self.assertRaises(b.RoomError):
+                b.list_setting(bad)
+        i = NS(guild=NS(id=gid), user=NS(guild_permissions=NS(administrator=False)))
+        with self.assertRaises(b.RoomError):
+            await b.ToolsAdmin(gid).interaction_check(i)
+        with patch.object(b.bot, "get_guild", return_value=None):
+            await b.update_tools(gid, size=6, watch=False, grace=60)
+        b.load_voice_options()
+        self.assertEqual(b.pref(gid, "size"), 6)
+        self.assertFalse(b.pref(gid, "watch"))
+        self.assertIn("60s", b.admin_summary(gid))
+        self.assertNotIn("Watchlist", [v.label for v in b.AssistantHub(gid).children])
+        self.assertTrue(b.AssistantHub().is_persistent())
+        self.assertTrue(b.SquadLink().is_persistent())
+
+    async def test_hub(self):
+        ch = MagicMock(spec=discord.TextChannel)
+        ch.id = 68
+        ch.send = AsyncMock(return_value=NS(id=778))
+        msg = NS(edit=AsyncMock(), delete=AsyncMock())
+        ch.get_partial_message.return_value = msg
+        g = NS(id=385, get_channel=lambda cid: ch)
+        await b.sync_hub(g, ch)
+        await b.sync_hub(g, ch)
+        self.assertEqual(ch.send.await_count, 1)
+        msg.edit.assert_awaited_once()
+        await b.sync_hub(g, remove=True)
+        msg.delete.assert_awaited_once()
+        self.assertIsNone(b.VOICE_OPTIONS[385]["hub"])
+
+    async def test_inventory(self):
+        item = b.find_value_item("Spider Tv")
+        key = item["item_key"]
+        rows = b.edit_collection(701, 2, "inventory", key, 2)
+        self.assertEqual(rows[key], "2")
+        self.assertIn("Spider Tv", b.holdings(rows).description)
+        self.assertFalse(b.edit_collection(701, 3, "inventory"))
+        self.assertFalse(b.edit_collection(702, 2, "inventory"))
+        self.assertFalse(b.edit_collection(701, 2, "inventory", key, 0))
+        self.assertIn("Price history", b.history_chart(item).title)
+        self.assertEqual(len(b.UnitTools(701, item, b.DEFAULT_VALUE_LIST_URL).children), 4)
+        i = NS(guild=NS(id=701), user=NS(id=44), response=AsyncMock())
+        await b.compare_cmd.callback(i, "Spider Tv", "Engineer Cameraman")
+        self.assertTrue(i.response.send_message.await_args.kwargs["ephemeral"])
+        await b.calculator(i, "Spider Tv")
+        modal = i.response.send_modal.await_args.args[0]
+        self.assertTrue(modal.private)
+        self.assertEqual(modal.give_input.default, "Spider Tv")
+
+    async def test_watch_delivery(self):
+        key = b.find_value_item("Spider Tv")["item_key"]
+        b.edit_collection(711, 2, "watch", key)
+        b.sql("UPDATE collections SET amount='100' WHERE guild=711")
+        member = NS(send=AsyncMock())
+        with patch.object(b.bot, "get_guild", return_value=NS(name="CMTD", get_member=lambda uid: member)):
+            with patch.dict(b.VOICE_OPTIONS, {711: {"tools": {"watch": False}}}):
+                await b.deliver_alerts()
+                member.send.assert_not_awaited()
+            await b.deliver_alerts()
+            await b.deliver_alerts()
+            member.send.assert_awaited_once()
+        self.assertFalse(b.edit_collection(711, 2, "watch", key))
+
+    async def test_retention(self):
+        with patch.object(b.time, "time", return_value=time.time() - 86400):
+            b.record_usage(555, 23, "guest")
+            b.record_usage(555, 24, "guest")
+        b.record_usage(555, 23, "matched")
+        report = b.usage_report(555)
+        self.assertIn("2 new · 1 came back", report.fields[5].value)
+        self.assertIn("1 unique", report.fields[4].value)
+        with patch.dict(b.VOICE_OPTIONS, {555: {"tools": {"metrics": False}}}):
+            await b.track_usage(555, 23, "trigger")
+        self.assertEqual(b.sql("SELECT hits FROM usage_daily WHERE guild=555 AND metric='trigger'"), [])
 
 
 class ValueAnnouncements(unittest.IsolatedAsyncioTestCase):

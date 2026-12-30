@@ -147,6 +147,9 @@ def check_and_update_schema():
 def init_db():
     with get_db() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""CREATE TABLE IF NOT EXISTS collections (
+            guild INTEGER, member INTEGER, kind TEXT, unit TEXT, amount TEXT,
+            PRIMARY KEY(guild, member, kind, unit))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS usage_daily (
             day INTEGER, guild INTEGER, metric TEXT, visitor TEXT, hits INTEGER NOT NULL,
             PRIMARY KEY(day, guild, metric, visitor))""")
@@ -2244,6 +2247,13 @@ def build_trade_comparison_embed(
     else:
         diff_summary = "⚖️ Both sides have **equal** numeric value (`0` difference)"
 
+    if any(x["unknown"] or x["oc_count"] or not x["matched"] or
+           any(parse_numeric_value(unit["value_text"]) is None for unit,_,_ in x["matched"])
+           for x in (give_side,get_side)):
+        diff_summary = "No verdict · Some units have no comparable price."
+    else:
+        diff_summary = ("Win" if diff>0 else "Loss" if diff<0 else "Fair") + " · " + diff_summary
+
     def _format_lines(side: Dict[str, Any]) -> str:
         if not side["matched"]:
             return "*No recognized units*"
@@ -2455,8 +2465,8 @@ class TradeCalcModal(SafeModal, title="CMTD Trade Calculator"):
 
         await interaction.response.send_message(
             embed=embed,
-            view=view,
-            ephemeral=False,
+            view=None if getattr(self,"private",False) else view,
+            ephemeral=getattr(self,"private",False),
         )
 
 
@@ -2823,8 +2833,9 @@ class QuickValueLookupModal(SafeModal, title="Check Unit Value"):
             )
         site_url = get_guild_settings(interaction.guild.id)["value_list_url"] if interaction.guild else DEFAULT_VALUE_LIST_URL
         embed = build_unit_value_embed(interaction.guild, item, site_url, partner=partner)
-        view = build_link_view("Open Full Value List", site_url)
+        view = UnitTools(interaction.guild.id,item,site_url,partner)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await track_usage(interaction.guild.id,interaction.user.id,"unit/"+item["name"])
 
 
 class ValueHubView(SafeView):
@@ -3267,6 +3278,10 @@ class CommunityBot(commands.Bot):
         self.add_view(SignChangelogVoteView())
         self.add_view(ValueHubView())
         self.add_view(KnockView())
+        self.add_view(AssistantHub())
+        self.add_view(SquadLink())
+        if not price_alerts.is_running():
+            price_alerts.start()
         if not voice_sweep.is_running():
             voice_sweep.start()
         self.add_view(VoiceControlView())
@@ -3277,7 +3292,7 @@ class CommunityBot(commands.Bot):
 
     async def close(self):
         global HTTP_SESSION
-        for task in (voice_sweep,background_scheduler):
+        for task in (voice_sweep,background_scheduler,price_alerts):
             task.cancel()
         for pool in (WFL_WORKERS,REFRESH,POLL_UPDATE_TASKS,SIGN_VOTE_UPDATE_TASKS,VALUE_VOTE_UPDATE_TASKS):
             for task in list(pool.values()):
@@ -3849,49 +3864,28 @@ def build_lfg_embed(
     note: str = "",
     is_locked: bool = False,
 ) -> discord.Embed:
-    mode_emoji = "🎮"
     mode_color = 0x5865F2
-    for m_name, m_em, m_col in LFG_GAME_MODES:
+    for m_name, _m_em, m_col in LFG_GAME_MODES:
         if m_name.lower() == game_mode.lower():
-            mode_emoji = m_em
             mode_color = m_col
             break
 
     humans = [m for m in vc.members if not m.bot]
     cur_count = len(humans)
-    max_slots = vc.user_limit
+    max_slots = TEMP_VOICE_CACHE.get(vc.id,{}).get("cfg",{}).get("limit",vc.user_limit)
 
-    if is_locked:
-        status_badge = "🔒 **LOCKED BY HOST**"
-        mode_color = 0x95A5A6
-    elif max_slots > 0 and cur_count >= max_slots:
-        status_badge = f"🔴 **FULL ({cur_count}/{max_slots})**"
-        mode_color = 0xE74C3C
-    elif max_slots > 0:
+    slots = f"{cur_count}/{max_slots or '∞'}"
+    status = "Full" if max_slots and cur_count>=max_slots else "By request" if is_locked else "Open"
+    bar = ""
+    if 0 < max_slots <= 10:
         filled = min(cur_count, max_slots)
-        bar = "🟩" * filled + "⬜" * max(max_slots - filled, 0)
-        status_badge = f"🟢 **OPEN ({cur_count}/{max_slots})**\n`{bar}`"
-    else:
-        status_badge = f"🟢 **OPEN ({cur_count} / ∞ Unlimited)**"
-
-    desc_parts = [f"**Voice Room:** {vc.mention} (`{vc.name}`)"]
-    if note and note.strip():
-        desc_parts.append(f"📝 **Note:** *{note.strip()}*")
-
-    embed = SizedEmbed(
-        title=f"{mode_emoji} Squad LFG • {game_mode}",
-        description="\n".join(desc_parts),
-        color=mode_color,
-        timestamp=datetime.now(timezone.utc),
-    )
-    embed.add_field(name="🎯 Game Mode", value=f"**`{game_mode}`**", inline=True)
-    embed.add_field(name="⚙️ Modifiers", value=f"**`{modifiers}`**", inline=True)
-    embed.add_field(name="👑 Host", value=f"<@{owner_id}>", inline=True)
-    embed.add_field(name="👥 Squad Slots", value=status_badge, inline=False)
-    embed.set_footer(
-        text=f"{vc.guild.name} • Live Squad Finder (Auto-deletes when room closes)",
-        icon_url=vc.guild.icon.url if vc.guild.icon else None,
-    )
+        bar = "   "+"▰"*filled+"▱"*(max_slots-filled)
+    parts = [f"{vc.mention}  ·  <@{owner_id}>",f"**{slots}**   {status}{bar}"]
+    if modifiers and modifiers != "No Modifiers":
+        parts.append(modifiers)
+    if note:
+        parts.append(discord.utils.escape_markdown(note))
+    embed = SizedEmbed(title=game_mode,description="\n".join(parts),color=mode_color)
     return embed
 
 
@@ -3925,6 +3919,10 @@ async def refresh_lfg_posts_for_voice(vc: discord.VoiceChannel):
     if not rows:
         return
 
+    if (not room or room.get("is_hidden") or not pref(vc.guild.id,"squads")
+            or (room.get("is_locked") and not pref(vc.guild.id,"knock"))):
+        await delete_lfg_posts_for_voice(vc.guild, vc.id)
+        return
     owner_id = room["owner_id"] if room else rows[0][2]
     is_locked = room.get("is_locked", False) if room else False
     g_mode = rows[0][3]
@@ -3949,7 +3947,7 @@ async def refresh_lfg_posts_for_voice(vc: discord.VoiceChannel):
                 note=note or "",
                 is_locked=is_locked,
             )
-            await msg.edit(embed=embed, view=build_lfg_join_view(vc.guild.id, vc.id))
+            await msg.edit(embed=embed, view=SquadLink(is_locked, bool(vc.user_limit and humans_cnt>=vc.user_limit)))
         except discord.NotFound:
             def remove_post_db(msg_id=msg_id):
                 with get_db() as conn:
@@ -4007,7 +4005,9 @@ class LfgBuilderView(SafeView):
         self.vc = vc
         self.room = room
         self.lfg_channels = lfg_channels
-        self.selected_mode = "Nightmare"
+        modes = pref(vc.guild.id,"modes")
+        self.selected_mode = "Nightmare" if "Nightmare" in modes else modes[0]
+        self.seats = None
         self.selected_modifiers: List[str] = ["No Modifiers"]
         self.selected_target = str(lfg_channels[0].id)
 
@@ -4015,13 +4015,12 @@ class LfgBuilderView(SafeView):
             discord.SelectOption(
                 label=m_name,
                 value=m_name,
-                emoji=m_em,
                 default=(m_name == self.selected_mode),
             )
-            for m_name, m_em, _ in LFG_GAME_MODES
+            for m_name in modes
         ]
         mode_select = discord.ui.Select(
-            placeholder="🎯 Step 1: Choose Game Mode...",
+            placeholder="Game mode",
             options=mode_options,
             row=0,
         )
@@ -4038,7 +4037,7 @@ class LfgBuilderView(SafeView):
             for mod_name, mod_em in LFG_MODIFIERS
         ]
         mod_select = discord.ui.Select(
-            placeholder="⚙️ Step 2: Select Modifiers (Optional, multi-select)...",
+            placeholder="Modifiers",
             options=mod_options,
             min_values=1,
             max_values=len(mod_options),
@@ -4067,27 +4066,34 @@ class LfgBuilderView(SafeView):
                 ),
             ]
             ch_select = discord.ui.Select(
-                placeholder="📍 Step 3: Select LFG Channel...",
+                placeholder="Post in",
                 options=ch_options,
                 row=2,
             )
             ch_select.callback = self.on_channel_select
             self.add_item(ch_select)
 
+        limits = discord.ui.Select(placeholder="Room size · keep current by default",row=3,
+            options=[discord.SelectOption(label=f"{n} players",value=str(n))
+                     for n in sorted({2,3,4,5,6,8,pref(vc.guild.id,"size")})])
+        async def set_seats(i):
+            self.seats = limits.values[0]
+            await i.response.defer()
+        limits.callback = set_seats
+        self.add_item(limits)
+
         pub_btn = discord.ui.Button(
             style=discord.ButtonStyle.success,
-            label="Post Squad LFG",
-            emoji="🚀",
-            row=3,
+            label="Post squad",
+            row=4,
         )
         pub_btn.callback = self.on_publish_click
         self.add_item(pub_btn)
 
         note_btn = discord.ui.Button(
             style=discord.ButtonStyle.secondary,
-            label="Add Note & Post",
-            emoji="📝",
-            row=3,
+            label="Add requirements & post",
+            row=4,
         )
         note_btn.callback = self.on_note_click
         self.add_item(note_btn)
@@ -4126,7 +4132,8 @@ class LfgBuilderView(SafeView):
         if self.vc.id not in TEMP_VOICE_CACHE:
             return await interaction.response.send_message("❌ This voice room is no longer active.", ephemeral=True)
 
-        LFG_POST_COOLDOWNS[interaction.user.id] = now
+        enabled(self.vc.guild.id,"squads")
+        require(self.selected_mode in pref(self.vc.guild.id,"modes"),"Reopen Find squad.")
         mods_text = ", ".join(self.selected_modifiers) if self.selected_modifiers else "No Modifiers"
 
         if self.selected_target == "both":
@@ -4134,9 +4141,26 @@ class LfgBuilderView(SafeView):
         else:
             target_channels = [ch for ch in self.lfg_channels if str(ch.id) == self.selected_target] or [self.lfg_channels[0]]
 
-        require(TEMP_VOICE_CACHE[self.vc.id]["owner_id"]==interaction.user.id and here(interaction.user,self.vc.id))
-        self.room = TEMP_VOICE_CACHE[self.vc.id]
         await interaction.response.defer(ephemeral=True,thinking=True)
+        async with vc_lock(self.vc.id):
+            require(time.time()-LFG_POST_COOLDOWNS.get(interaction.user.id,0)>=LFG_COOLDOWN_SECONDS,
+                    "Your squad was just posted.")
+            vc, room = room_for(interaction,self.vc.id)
+            authorize(interaction,vc,room,"Find Squad")
+            require(not room["cfg"]["hidden"],"Show your room before recruiting.")
+            require(not room["cfg"]["locked"] or pref(vc.guild.id,"knock"),"Unlock your room first.")
+            settings = get_guild_settings(vc.guild.id)
+            require(all(ch.id in [settings.get(f"lfg_channel_{n}_id") for n in (1,2)] for ch in target_channels),
+                    "Posting channels changed. Reopen Find squad.")
+            if self.seats is not None:
+                require(int(self.seats)>=len(vc.voice_states),"Choose enough seats for everyone in this room.")
+                await change(interaction,vc,room,"Limit",self.seats)
+                queue_refresh(vc.id)
+            self.room = room
+            self.vc = vc
+            await self.send_posts(interaction, note, mods_text, target_channels)
+
+    async def send_posts(self,interaction,note,mods_text,target_channels):
         await delete_lfg_posts_for_voice(self.vc.guild, self.vc.id)
 
         embed = build_lfg_embed(
@@ -4147,7 +4171,8 @@ class LfgBuilderView(SafeView):
             note=note,
             is_locked=self.room.get("is_locked", False),
         )
-        view = build_lfg_join_view(self.vc.guild.id, self.vc.id)
+        limit = self.room["cfg"]["limit"]
+        view = SquadLink(self.room["cfg"]["locked"],bool(limit and len(self.vc.voice_states)>=limit))
 
         posted_links: List[str] = []
         now_ts = int(time.time())
@@ -4185,21 +4210,14 @@ class LfgBuilderView(SafeView):
                 ephemeral=True,
             )
 
+        LFG_POST_COOLDOWNS[interaction.user.id] = int(time.time())
         humans_cnt = len([m for m in self.vc.members if not m.bot])
         slots_txt = f"{humans_cnt}/{self.vc.user_limit}" if self.vc.user_limit > 0 else f"{humans_cnt} in squad"
         mod_suffix = f" • {mods_text}" if mods_text != "No Modifiers" else ""
         if not self.room.get("cfg",{}).get("status"):
             await update_voice_channel_status_text(self.vc, f"🎮 {self.selected_mode} [{slots_txt}]{mod_suffix}")
 
-        msg_text = (
-            f"📣 **Squad LFG published** in {', '.join(posted_links)}!\n"
-            f"• **Mode:** `{self.selected_mode}` | **Modifiers:** `{mods_text}`\n"
-            "• Slot counts & voice status update automatically as players join, and the post auto-deletes when your room closes."
-        )
-        if interaction.response.is_done():
-            await interaction.followup.send(msg_text, ephemeral=True)
-        else:
-            await interaction.response.send_message(msg_text, ephemeral=True)
+        await interaction.followup.send(f"Squad posted in {', '.join(posted_links)}.", ephemeral=True)
 
 
 async def get_or_create_watch_together_invite(vc: discord.VoiceChannel, user: discord.abc.User) -> str:
@@ -4478,7 +4496,13 @@ async def retire(g, cid, channel=None):
         except discord.NotFound:
             pass
     await asyncio.to_thread(forget, cid)
-    TEMP_VOICE_CACHE.pop(cid, None)
+    ended = TEMP_VOICE_CACHE.pop(cid, None)
+    if ended and ended.get("tracked_host"):
+        host = ended["tracked_host"]
+        await track_usage(g.id,host,"closed")
+        await track_usage(g.id,host,"duration",max(0,int(time.time())-ended["created_at"]))
+        if ended.get("had_guest"):
+            await track_usage(g.id,host,"social")
     RESTORED.discard(cid)
     await delete_lfg_posts_for_voice(g, cid)
 
@@ -4509,7 +4533,7 @@ def access(g, r, p):
         if role and role != g.default_role:
             out[role] = allow
     denied = set(p["blocked"] + r["bans"])
-    allowed = set(p["trusted"] + r["co"] + r["permit"])
+    allowed = set((p["trusted"] if pref(g.id,"friends") else []) + r["co"] + r["permit"])
     for uid in denied | allowed | set(r["muted"]) | {r["owner_id"], BOT_OWNER_ID, g.owner_id}:
         if not uid:
             continue
@@ -4541,9 +4565,12 @@ def next_owner(r, ids, now):
         r["absent"] = 0
     elif not r["absent"]:
         r["absent"] = now
-    if not r["absent"] or now < r["absent"] + GRACE:
+    if not r["absent"] or now < r["absent"] + room_grace(r):
         return None
-    return next((uid for uid in r["co"] if uid in ids), 0)
+    if not pref(r.get("guild_id"),"handoff"):
+        return 0
+    fallback = next((uid for uid in r.get("arrival_order",[]) if uid in ids),0) if pref(r.get("guild_id"),"fallback_host") else 0
+    return next((uid for uid in r["co"] if uid in ids), fallback)
 
 
 def panel(r, vc):
@@ -4552,20 +4579,19 @@ def panel(r, vc):
     state = "Hidden" if cfg["hidden"] else "Visible"
     access_label = "Locked" if cfg["locked"] else "Open"
     members = f"{count} / {cfg['limit'] or '∞'}"
-    text = f"👑 <@{r['owner_id']}>"
+    text = f"Host · <@{r['owner_id']}>"
     if r["co"]:
         text += "   •   Helpers " + ", ".join(f"<@{u}>" for u in r["co"])
     if cfg["status"]:
         text += "\n" + discord.utils.escape_markdown(cfg["status"])
     if r["absent"]:
-        until = r["absent"] + GRACE
+        until = r["absent"] + room_grace(r)
         text += f"\nOwner away • Claim opens <t:{until}:R>" if time.time() < until else "\nOwner away • Claim available"
     e = SizedEmbed(title=cfg["name"], description=text,
                    color=0xE2A44A if cfg["locked"] or cfg["hidden"] else 0x37BD97)
     e.add_field(name="Members", value=members)
     e.add_field(name="Access", value=f"{access_label} · {state}")
-    e.add_field(name="Audio", value=f"{cfg['bitrate']//1000} kbps · {cfg['region'] or 'Auto'}")
-    e.set_footer(text="Members manages this room  •  /vc opens private controls")
+    e.set_footer(text="More for setup  ·  /vc for private controls")
     return e
 
 
@@ -4625,6 +4651,8 @@ async def handle_join_to_create(member, trigger):
                 require(g.id not in LOCKDOWN_IN_PROGRESS and not await asyncio.to_thread(is_lockdown_active, g.id))
                 p = await asyncio.to_thread(profile, g.id, uid)
                 cfg = p["settings"].copy()
+                if not pref(g.id,"ghost"):
+                    cfg["hidden"] = False
                 try:
                     cfg["name"] = clean_voice(cfg["name"] or f"🔊 {member.display_name}'s Room", gid=g.id)
                 except RoomError:
@@ -4670,6 +4698,9 @@ async def handle_join_to_create(member, trigger):
                     except Exception:
                         await retire(g, vc.id, vc)
                         raise
+                    if pref(g.id,"metrics") and uid != BOT_OWNER_ID:
+                        r["tracked_host"] = uid
+                        await save_room(r)
                     await track_usage(g.id, uid, "created")
                     if cfg["slow"]:
                         await vc.edit(slowmode_delay=cfg["slow"])
@@ -4699,7 +4730,7 @@ async def transfer(vc, r, uid):
                 await m.move_to(None)
 
 
-async def reconcile(g, cid, event=None):
+async def reconcile(g, cid, event=None, guest=False):
     async with vc_lock(cid):
         if g.unavailable or cid not in TEMP_VOICE_CACHE:
             return
@@ -4739,12 +4770,16 @@ async def reconcile(g, cid, event=None):
         busy = {
             x["owner_id"] for x in TEMP_VOICE_CACHE.values() if x["guild_id"] == g.id and x["channel_id"] != cid
         }
+        order = [uid for uid in r.get("arrival_order",[]) if uid in ids]
+        r["arrival_order"] = order + [uid for uid in vc.voice_states if uid in ids and uid not in order]
         successor = next_owner(r, ids - busy, now)
         if not ids and (
-            successor is not None or (restore and not event and not old and now - r["created_at"] > GRACE)
+            successor is not None or (restore and not event and not old and now - r["created_at"] > room_grace(r))
         ):
             await retire(g, cid, vc)
             return
+        if guest and pref(g.id,"metrics"):
+            r["had_guest"] = True
         if event:
             record(r, event)
             r["last_active_at"] = now
@@ -4768,7 +4803,7 @@ async def reconcile(g, cid, event=None):
             event
             or old != r["absent"]
             or successor
-            or (r["absent"] and now >= r["absent"] + GRACE and not r.get("claim_ready"))
+            or (r["absent"] and now >= r["absent"] + room_grace(r) and not r.get("claim_ready"))
         ):
             r["claim_ready"] = successor == 0
             await save_room(r)
@@ -4779,6 +4814,12 @@ async def reconcile(g, cid, event=None):
 async def voice_sweep():
     if not bot.is_ready():
         return
+    for key,(expiry,_) in list(REQUEST_REPLIES.items()):
+        if expiry<=time.time():
+            REQUEST_REPLIES.pop(key,None)
+    for key,expiry in list(LFG_INTEREST.items()):
+        if expiry<=time.time():
+            LFG_INTEREST.pop(key,None)
     for key, expiry in list(COOLDOWN.items()):
         if expiry <= time.time():
             COOLDOWN.pop(key, None)
@@ -4832,7 +4873,7 @@ HELPER = {
     "Decline",
     "Blacklist",
 }
-PUBLIC = {"Claim", "Call mod", "Watch Together", "Knock"}
+PUBLIC = {"More", "Claim", "Call mod", "Watch Together", "Knock"}
 
 
 def room_for(i, cid):
@@ -4969,7 +5010,8 @@ class RoomPeople(SafeView):
             if actor.id == r["owner_id"]:
                 action(2, "Co-owner ±", "Remove helper" if selected in r["co"] else "Add helper", "🛡️")
                 action(2, "Transfer", "Transfer", "👑")
-                action(3, "Trusted ±", "Untrust" if trusted else "Trust", "⭐")
+                if pref(vc.guild.id,"friends"):
+                    action(3, "Trusted ±", "Untrust" if trusted else "Trust", "⭐")
                 if not staff(target):
                     action(3, "Block ±", "Block forever", "🚫", DANGER)
         if self.page:
@@ -5098,24 +5140,24 @@ class VoiceControlView(SafeView):
         self.cid = cid
         cfg = r["cfg"] if r else BASE
         for row, key, label, emoji, style in [
-            (0, "Members", "Members", "👥", PRIMARY),
-            (0, "Permit", "Invite", "🎟️", GREEN),
-            (0, "Settings", "Settings", "⚙️", GRAY),
-            (1, "Lock / Unlock", "Unlock" if cfg["locked"] else "Lock", "🔓" if cfg["locked"] else "🔒", GRAY),
-            (1, "Hide / Show", "Show" if cfg["hidden"] else "Hide", "👁️", GRAY),
-            (1, "Limit", "Limit", "🎚️", GRAY),
-            (2, "Find Squad", "Squad", "📣", GRAY),
-            (2, "Watch Together", "Watch", "🎬", GRAY),
-            (2, "Call mod", "Report", "🛡️", GRAY),
+            (0,"Lock / Unlock","Unlock" if cfg["locked"] else "Lock",None,GRAY),
+            (0,"Members","Members",None,PRIMARY),
+            (0,"Permit","Invite",None,GRAY),
+            (1,"Find Squad","Find squad",None,GREEN),
+            (1,"More","More",None,GRAY),
         ]:
-            room_button(self, row, label, emoji, partial(self.click, key), style, key=key)
-        if not r or (r["absent"] and time.time() >= r["absent"] + GRACE):
-            room_button(self, 3, "Claim room", "👑", partial(self.click, "Claim"), GREEN, key="Claim")
+            if key=="Find Squad" and r and not pref(r["guild_id"],"squads"):
+                continue
+            room_button(self,row,label,emoji,partial(self.click,key),style,key=key)
+        if not r or (r["absent"] and time.time() >= r["absent"] + room_grace(r)):
+            room_button(self,1,"Claim room",None,partial(self.click,"Claim"),GREEN,key="Claim")
 
     async def click(self, a, i):
         cid = self.cid or i.channel_id
         vc, r = room_for(i, cid)
         authorize(i, vc, r, a)
+        if a=="More":
+            return await i.response.send_message("Room options",view=QuickRoom(vc,r,i.user),ephemeral=True)
         if a == "Members":
             view = RoomPeople(vc, r, i.user)
             return await i.response.send_message(view.text, view=view, ephemeral=True)
@@ -5150,6 +5192,8 @@ class VoiceControlView(SafeView):
                 room_button(view, 0, action, None, partial(limit_step, cid, action))
             return await i.response.send_message(limit_text(r), view=view, ephemeral=True)
         if a == "Find Squad":
+            enabled(vc.guild.id,"squads")
+            require(not r["cfg"]["hidden"],"Show the room before recruiting.")
             s = get_guild_settings(i.guild.id)
             channels = [i.guild.get_channel(s.get(f"lfg_channel_{n}_id")) for n in (1, 2)]
             channels = list(dict.fromkeys(c for c in channels if isinstance(c, discord.TextChannel)))
@@ -5199,7 +5243,7 @@ class RoomSettings(SafeView):
             discord.SelectOption(
                 label=f"{a.split()[0]} preset {a[-1]}", value=a, emoji="💾" if a.startswith("Save") else "🎛️"
             )
-            for a in SLOTS
+            for a in SLOTS if pref(vc.guild.id,"presets")
         ]
         opts += [discord.SelectOption(label=a, emoji="⚠️") for a in ("Clear bans", "Reset profile", "Delete room")]
         menu = discord.ui.Select(placeholder="Presets & room actions", options=opts, row=4)
@@ -5242,7 +5286,7 @@ class KnockView(SafeView):
     def __init__(self):
         super().__init__(timeout=None)
         for a, label in zip(
-            ("Accept", "Decline", "Blacklist"), ("Пустить", "Отклонить", "В ЧС комнаты"), strict=True
+            ("Accept", "Decline", "Blacklist"), ("Accept", "Decline", "Block"), strict=True
         ):
             b = discord.ui.Button(label=label, custom_id="jtc2:knock:" + a)
             b.callback = partial(self.answer, a)
@@ -5295,6 +5339,13 @@ async def change(i, vc, r, a, v):
     g, uid, cid = i.guild, i.user.id, vc.id
     now = int(time.time())
     cfg = r["cfg"]
+    feature = {"Knock":"knock","Trusted ±":"friends","Watch Together":"games"}.get(a)
+    if feature:
+        enabled(g.id,feature)
+    if a in SLOTS:
+        enabled(g.id,"presets")
+    if a=="Hide / Show" and not cfg["hidden"]:
+        enabled(g.id,"ghost")
     if a == "Call mod":
         ch = g.get_channel(voice_alert_channel(g.id))
         require(ch, "Staff channel not configured.")
@@ -5332,6 +5383,7 @@ async def change(i, vc, r, a, v):
         return "Ownership claimed."
     p = await asyncio.to_thread(profile, g.id, r["owner_id"])
     if a == "Knock":
+        require(not vc.user_limit or len(vc.voice_states)<vc.user_limit,"This room is full.")
         require(
             cfg["locked"]
             and not cfg["hidden"]
@@ -5353,10 +5405,14 @@ async def change(i, vc, r, a, v):
         r["requests"] = {k: t for k, t in r["requests"].items() if t[1] > now}
         r["requests"][str(msg.id)] = [uid, now + 120]
         await save_room(r)
-        return "Request sent."
+        REQUEST_REPLIES[msg.id] = (now+120,i)
+        return "Request sent. It expires in two minutes."
     cooldown(("edit", cid, uid), 1.5)
     request = a in ("Accept", "Decline", "Blacklist")
     if request:
+        if a=="Accept":
+            require(not cfg["hidden"] and (not vc.user_limit or len(vc.voice_states)<vc.user_limit),
+                    "The room is hidden or full.")
         entry = r["requests"].pop(str(i.message.id), None)
         require(entry and entry[1] > now, "Request expired or resolved.")
         if a != "Decline":
@@ -5411,9 +5467,9 @@ async def change(i, vc, r, a, v):
                 if u not in r["permit"]:
                     r["permit"].append(u)
             elif a == "Co-owner ±":
-                enabled = toggle(r["co"], u)
+                added = toggle(r["co"], u)
                 require(len(r["co"]) <= 3, "Maximum three co-owners.")
-                result = "Co-owner added." if enabled else "Co-owner removed."
+                result = "Co-owner added." if added else "Co-owner removed."
             else:
                 result = "Trusted friend added." if toggle(p["trusted"], u) else "Trusted friend removed."
         if not result:
@@ -5474,6 +5530,8 @@ async def change(i, vc, r, a, v):
         else:
             require(a[-1] in p["slots"], "Empty preset.")
             cfg.update(p["slots"][a[-1]])
+            if not pref(g.id,"ghost"):
+                cfg["hidden"] = False
             cfg["name"] = clean_voice(cfg["name"], gid=g.id)
             cfg["status"] = clean_voice(cfg["status"], 500, True, gid=g.id)
             cfg["bitrate"] = min(cfg["bitrate"], int(g.bitrate_limit))
@@ -5511,9 +5569,21 @@ async def change(i, vc, r, a, v):
         p["settings"] = cfg.copy()
     record(r, f"<@{uid}> {a} " + (target.mention if target else cfg["name"] if "name" in edits else ""))
     await save_room(r, p)
+    if cfg["hidden"] and not old["hidden"]:
+        await delete_lfg_posts_for_voice(g,cid)
     if kick and here(target, cid):
         await target.move_to(None, reason=f"JTC {a} by {uid}")
     if request:
+        reply = REQUEST_REPLIES.pop(i.message.id,None)
+        if reply and reply[1].user.id==entry[0]:
+            try:
+                if a=="Permit":
+                    await reply[1].edit_original_response(content="Request accepted.",
+                        view=build_link_view("Join voice",f"https://discord.com/channels/{g.id}/{cid}"))
+                else:
+                    await reply[1].edit_original_response(content="Request declined.",view=None)
+            except discord.HTTPException:
+                pass
         await i.message.edit(content=f"Request resolved by <@{uid}> • {a}", view=None)
     if cfg["status"] != old["status"] or a == "Set status":
         try:
@@ -7808,7 +7878,7 @@ async def build_panel_embed(guild: discord.Guild) -> discord.Embed:
 
     embed = SizedEmbed(
         title="⚙️ Server Control Panel",
-        description="Configure Starboard, W/F/L reactions, Value & Sign System, Voice 2.0 + LFG, Anti-Scam, Clan Tag Reward & Lockdown.",
+        description="Tools opens the member hub, feature switches and defaults. Set voice channels in Voice + LFG.",
         color=0x5865F2,
     )
     embed.add_field(name="💡 Ideas / 🌟 Showcase", value=f"{ideas} / {showcase} (`⭐ {s['star_threshold']}`)", inline=True)
@@ -7922,13 +7992,10 @@ class ControlPanelView(SafeView):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="W/F/L Mode", style=discord.ButtonStyle.secondary, emoji="⚖️", row=4)
-    async def toggle_wfl_mode_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.guild:
-            return
-        cur = get_guild_settings(interaction.guild.id).get("wfl_smart_filter", True)
-        await asyncio.to_thread(update_guild_settings,interaction.guild.id, wfl_smart_filter=not cur)
-        await interaction.response.edit_message(embed=await build_panel_embed(interaction.guild), view=self)
+    @discord.ui.button(label="Tools", style=discord.ButtonStyle.primary, row=4)
+    async def tools(self, interaction: discord.Interaction, button: discord.ui.Button):
+        gid = interaction.guild.id
+        await interaction.response.send_message(admin_summary(gid),view=ToolsAdmin(gid),ephemeral=True)
 
 
 # -------------------------------------------------------------
@@ -8073,6 +8140,700 @@ async def sign_partner_autocomplete(interaction: discord.Interaction, current: s
     ]
 
 
+
+# Guild preferences share the existing SQLite-backed administrative settings.
+FEATURES = {
+    "values": "Hub · Value search",
+    "calc": "Hub · Calculator",
+    "wfl": "Hub · W/F/L",
+    "room": "Hub · Create room",
+    "quick": "Quick setup",
+    "themes": "Room themes",
+    "ghost": "Ghost mode",
+    "presets": "Saved presets",
+    "friends": "Trusted friends",
+    "knock": "Join requests",
+    "handoff": "Auto-transfer to co-hosts",
+    "fallback_host": "If no co-host, transfer to a guest",
+    "squads": "Squad finder",
+    "history": "Price history",
+    "watch": "Price alerts",
+    "compare": "Compare units",
+    "inventory": "Inventory",
+    "metrics": "Usage statistics",
+    "games": "Watch Together",
+}
+DEFAULTS = dict(
+    fallback_host=False,
+    grace=GRACE,
+    size=4,
+    themes=["Hangout", "Grinding", "Trading"],
+    modes=[m[0] for m in LFG_GAME_MODES],
+    watch_limit=20,
+)
+LFG_INTEREST = {}
+REQUEST_REPLIES = {}
+
+
+def pref(gid, key):
+    return VOICE_OPTIONS.get(gid, {}).get("tools", {}).get(key, DEFAULTS.get(key, True))
+
+
+def enabled(gid, key):
+    require(pref(gid, key), "This option is turned off on this server.")
+
+
+def room_grace(room):
+    return pref(room.get("guild_id"), "grace")
+
+
+def admin_summary(gid):
+    hub = VOICE_OPTIONS.get(gid, {}).get("hub")
+    off = ", ".join(label for key, label in FEATURES.items() if not pref(gid, key))
+    return (
+        f"**Server tools**\nHub · {f'<#{hub[0]}>' if hub else 'Not published'}\n"
+        f"Squad · {pref(gid, 'size')} seats   /   Host grace · {pref(gid, 'grace')}s   /   "
+        f"Alerts · {pref(gid, 'watch_limit')} per member\n"
+        f"W/F/L filter · {'Smart' if get_guild_settings(gid).get('wfl_smart_filter', True) else 'All messages'}\n"
+        f"Off · {off or 'None'}\nChoose a channel to publish or move the hub. "
+        "Use Voice + LFG in /panel to set the lobby and squad channels."
+    )
+
+
+async def update_tools(gid, **updates):
+    async with vc_lock(("tools", gid)):
+        opts = dict(VOICE_OPTIONS.get(gid, {}).get("tools", {}), **updates)
+        await save_voice_option(gid, "tools", opts)
+        for cid, room in list(TEMP_VOICE_CACHE.items()):
+            if room["guild_id"] == gid:
+                if "friends" in updates:
+                    RESTORED.discard(cid)
+                queue_refresh(cid)
+        await sync_hub(bot.get_guild(gid))
+
+
+def list_setting(raw):
+    parts = list(dict.fromkeys(x.strip() for x in raw.split(",") if x.strip()))
+    require(
+        1 <= len(parts) <= 15 and all(len(x) <= 32 and not re.search(r"[@<>\n]", x) for x in parts),
+        "Use 1–15 comma-separated names of up to 32 characters.",
+    )
+    return parts
+
+
+class DefaultsModal(SafeModal, title="Server defaults"):
+    def __init__(self, gid):
+        super().__init__()
+        self.gid = gid
+        self.fields = {}
+        for key, label in [
+            ("grace", "Host grace and empty cleanup (30–600s)"),
+            ("size", "Squad size (2–99)"),
+            ("watch_limit", "Alerts per member (1–25)"),
+            ("themes", "Room themes, comma-separated"),
+            ("modes", "Squad modes, comma-separated"),
+        ]:
+            val = pref(gid, key)
+            field = discord.ui.TextInput(
+                label=label,
+                default=", ".join(val) if isinstance(val, list) else str(val),
+                max_length=550 if isinstance(val, list) else 3,
+            )
+            self.fields[key] = field
+            self.add_item(field)
+
+    async def on_submit(self, i):
+        check_voice_admin(i, self.gid)
+        values = {k: v.value.strip() for k, v in self.fields.items()}
+        for k, lo, hi in [("grace", 30, 600), ("size", 2, 99), ("watch_limit", 1, 25)]:
+            require(values[k].isdecimal() and lo <= int(values[k]) <= hi, f"Enter {lo}–{hi} for {k}.")
+            values[k] = int(values[k])
+        for k in ("themes", "modes"):
+            values[k] = list_setting(values[k])
+        await i.response.defer()
+        await update_tools(self.gid, **values)
+        await i.edit_original_response(content=admin_summary(self.gid), view=ToolsAdmin(self.gid))
+
+
+def hub_card():
+    return discord.Embed(
+        title="CMTD",
+        description="Check a trade or get a squad together.\nOnly you see your results.",
+        color=0x5084CB,
+    )
+
+
+async def sync_hub(guild, destination=None, remove=False):
+    if not guild:
+        return
+    async with vc_lock(("hub", guild.id)):
+        old = VOICE_OPTIONS.get(guild.id, {}).get("hub")
+        ch = guild.get_channel(old[0]) if old else None
+        message = ch.get_partial_message(old[1]) if isinstance(ch, discord.TextChannel) else None
+        if message and not remove and (not destination or destination.id == ch.id):
+            try:
+                await message.edit(embed=hub_card(), view=AssistantHub(guild.id))
+                return
+            except discord.NotFound:
+                destination = destination or ch
+        if remove:
+            if message:
+                try:
+                    await message.delete()
+                except discord.NotFound:
+                    pass
+            await save_voice_option(guild.id, "hub", None)
+        elif destination:
+            sent = await destination.send(embed=hub_card(), view=AssistantHub(guild.id))
+            await save_voice_option(guild.id, "hub", [destination.id, sent.id])
+            if message and destination.id != ch.id:
+                try:
+                    await message.delete()
+                except discord.NotFound:
+                    pass
+
+
+class ToolsAdmin(SafeView):
+    def __init__(self, gid):
+        super().__init__(timeout=300)
+        self.gid = gid
+        items = [discord.SelectOption(label=v, value=k, default=pref(gid, k)) for k, v in FEATURES.items()]
+        features = discord.ui.Select(
+            placeholder="Enabled features", options=items, min_values=0, max_values=len(items), row=0
+        )
+        features.callback = self.features
+        self.add_item(features)
+        channels = discord.ui.ChannelSelect(
+            placeholder="Publish hub in…", channel_types=[discord.ChannelType.text], row=1
+        )
+        channels.callback = self.publish
+        self.add_item(channels)
+        room_button(self, 2, "Defaults", None, self.defaults, PRIMARY)
+        room_button(self, 2, "Remove hub", None, self.remove)
+        room_button(self, 2, "W/F/L filter", None, self.wfl)
+
+    async def interaction_check(self, i):
+        check_voice_admin(i, self.gid)
+        return True
+
+    async def redraw(self, i):
+        await i.edit_original_response(content=admin_summary(self.gid), view=ToolsAdmin(self.gid))
+
+    async def features(self, i):
+        await i.response.defer()
+        await update_tools(self.gid, **{k: k in i.data.get("values", []) for k in FEATURES})
+        await self.redraw(i)
+
+    async def defaults(self, i):
+        await i.response.send_modal(DefaultsModal(self.gid))
+
+    async def publish(self, i):
+        ch = i.guild.get_channel(int(i.data["values"][0]))
+        require(
+            isinstance(ch, discord.TextChannel) and ch.permissions_for(i.user).send_messages,
+            "Choose a text channel you can post in.",
+        )
+        await i.response.defer()
+        await sync_hub(i.guild, ch)
+        await self.redraw(i)
+
+    async def remove(self, i):
+        await i.response.defer()
+        await sync_hub(i.guild, remove=True)
+        await self.redraw(i)
+
+    async def wfl(self, i):
+        await i.response.defer()
+        state = not get_guild_settings(self.gid).get("wfl_smart_filter", True)
+        await asyncio.to_thread(update_guild_settings, self.gid, wfl_smart_filter=state)
+        await self.redraw(i)
+
+
+class QuickRoom(SafeView):
+    def __init__(self, vc, room, actor):
+        super().__init__(timeout=120)
+        gid = vc.guild.id
+        handle = VoiceControlView(vc.id, room, True)
+        if actor.id == room["owner_id"]:
+            if pref(gid, "quick"):
+                for label, seats in [("Duo", 2), ("Trio", 3), ("Squad", pref(gid, "size"))]:
+                    room_button(self, 0, f"{label} · {seats}", None, partial(self.resize, vc.id, seats))
+            room_button(self, 0, "Custom limit", None, partial(handle.click, "Limit"))
+            if pref(gid, "ghost"):
+                room_button(
+                    self,
+                    1,
+                    "Show room" if room["cfg"]["hidden"] else "Ghost mode",
+                    None,
+                    partial(self.hide, vc.id),
+                )
+            room_button(self, 1, "Settings", None, partial(handle.click, "Settings"))
+            if pref(gid, "themes"):
+                menu = discord.ui.Select(
+                    placeholder="Rename with a theme",
+                    row=3,
+                    options=[discord.SelectOption(label=x) for x in pref(gid, "themes")],
+                )
+                menu.callback = partial(self.theme, vc.id)
+                self.add_item(menu)
+        elif actor.id in room["co"]:
+            room_button(self, 1, "Status", None, partial(handle.click, "Settings"))
+        if pref(gid, "games"):
+            room_button(self, 2, "Watch Together", None, partial(handle.click, "Watch Together"))
+        room_button(self, 2, "Report", None, partial(handle.click, "Call mod"))
+
+    async def resize(self, cid, n, i):
+        enabled(i.guild.id, "quick")
+        await run_action(i, cid, "Limit", str(n), replace=True)
+
+    async def hide(self, cid, i):
+        await run_action(i, cid, "Hide / Show", replace=True)
+
+    async def theme(self, cid, i):
+        gid = i.guild.id
+        enabled(gid, "themes")
+        theme = i.data["values"][0]
+        require(theme in pref(gid, "themes"), "Reopen the menu.")
+        await run_action(i, cid, "Rename", f"{theme} · {i.user.display_name}", replace=True)
+
+
+def valid_squad(guild, member, cid):
+    room = TEMP_VOICE_CACHE.get(cid)
+    vc = guild.get_channel(cid)
+    return bool(
+        room
+        and room.get("cfg")
+        and room["guild_id"] == guild.id
+        and vc
+        and not room["cfg"]["hidden"]
+        and vc.permissions_for(member).view_channel
+        and (not vc.user_limit or len(vc.voice_states) < vc.user_limit)
+    )
+
+
+async def join_squad(i, cid):
+    gid = i.guild.id
+    enabled(gid, "squads")
+    require(valid_squad(i.guild, i.user, cid), "This room is full or unavailable.")
+    vc, room = room_for(i, cid)
+    require(not here(i.user, cid), "You are already here.")
+    if not vc.permissions_for(i.user).connect:
+        require(room["cfg"]["locked"] and pref(gid, "knock"), "You cannot join this room.")
+        await run_action(i, cid, "Knock")
+    else:
+        await i.response.send_message(
+            "Open the voice channel to join.",
+            view=build_link_view("Join voice", f"https://discord.com/channels/{gid}/{cid}"),
+            ephemeral=True,
+        )
+    if pref(gid, "metrics"):
+        LFG_INTEREST[(cid, i.user.id)] = time.time() + 300
+
+
+class SquadLink(SafeView):
+    def __init__(self, locked=False, full=False):
+        super().__init__(timeout=None)
+        btn = discord.ui.Button(
+            label="Full" if full else "Request to join" if locked else "Join squad",
+            custom_id="squad:join",
+            style=PRIMARY,
+            disabled=full,
+        )
+        btn.callback = self.join
+        self.add_item(btn)
+
+    async def join(self, i):
+        row = await asyncio.to_thread(
+            sql,
+            "SELECT voice_channel_id FROM lfg_posts WHERE guild_id=? AND message_id=?",
+            (i.guild.id, i.message.id),
+            True,
+        )
+        require(row, "This listing has expired.")
+        await join_squad(i, row[0])
+
+
+async def squad_browser(i):
+    enabled(i.guild.id, "squads")
+    rows = await asyncio.to_thread(
+        sql,
+        """SELECT voice_channel_id,game_mode,channel_id FROM lfg_posts
+        WHERE guild_id=? ORDER BY created_at DESC""",
+        (i.guild.id,),
+    )
+    options = {}
+    for cid, mode, chid in rows:
+        channel = i.guild.get_channel(chid)
+        if (
+            not channel
+            or not channel.permissions_for(i.user).view_channel
+            or not valid_squad(i.guild, i.user, cid)
+        ):
+            continue
+        vc = i.guild.get_channel(cid)
+        access_label = "Request" if not vc.permissions_for(i.user).connect else "Join"
+        if access_label == "Request" and not pref(i.guild.id, "knock"):
+            continue
+        options[cid] = discord.SelectOption(
+            label=f"{mode} · {vc.name}"[:100],
+            value=str(cid),
+            description=f"{access_label} · {len(vc.voice_states)}/{vc.user_limit or '∞'}",
+        )
+        if len(options) == 25:
+            break
+    if not options:
+        return await i.response.send_message(
+            "No open squads yet. Create a room and choose Find squad.", ephemeral=True
+        )
+    view = SafeView(timeout=120)
+    menu = discord.ui.Select(placeholder="Choose a squad", options=list(options.values()))
+
+    async def select(j):
+        cid = int(menu.values[0])
+        require(cid in options, "Reopen Find squad.")
+        row = await asyncio.to_thread(
+            sql, "SELECT channel_id FROM lfg_posts WHERE guild_id=? AND voice_channel_id=?", (j.guild.id, cid)
+        )
+        require(
+            any((ch := j.guild.get_channel(x)) and ch.permissions_for(j.user).view_channel for (x,) in row),
+            "This listing has expired.",
+        )
+        await join_squad(j, cid)
+
+    menu.callback = select
+    view.add_item(menu)
+    await i.response.send_message("Available squads", view=view, ephemeral=True)
+
+
+class AssistantHub(SafeView):
+    def __init__(self, gid=None):
+        super().__init__(timeout=None)
+        for row, key, label in [
+            (0, "values", "Values"),
+            (0, "calc", "Calculator"),
+            (0, "wfl", "W/F/L"),
+            (1, "room", "Create room"),
+            (1, "squads", "Find squad"),
+            (2, "inventory", "Inventory"),
+            (2, "watch", "Watchlist"),
+            (2, "help", "Help"),
+        ]:
+            if gid and not pref(gid, key):
+                continue
+            btn = discord.ui.Button(
+                label=label,
+                custom_id="hub:" + key,
+                row=row,
+                style=PRIMARY if key in ("values", "room") else GRAY,
+            )
+            btn.callback = partial(self.open, key)
+            self.add_item(btn)
+
+    async def open(self, key, i):
+        gid = i.guild.id
+        require(
+            VOICE_OPTIONS.get(gid, {}).get("hub") == [i.channel_id, i.message.id], "This hub is inactive."
+        )
+        enabled(gid, key)
+        if key == "values":
+            return await i.response.send_modal(QuickValueLookupModal())
+        if key in ("calc", "wfl"):
+            return await calculator(i)
+        if key == "room":
+            cid = get_guild_settings(gid).get("jtc_channel_id")
+            lobby = i.guild.get_channel(cid) if cid else None
+            require(
+                lobby
+                and lobby.permissions_for(i.user).view_channel
+                and lobby.permissions_for(i.user).connect,
+                "No voice lobby available. Ask an admin to check Voice + LFG in /panel.",
+            )
+            return await i.response.send_message(
+                "Join the lobby to open your room. Use /vc for controls.",
+                view=build_link_view("Open lobby", f"https://discord.com/channels/{gid}/{cid}"),
+                ephemeral=True,
+            )
+        if key == "squads":
+            return await squad_browser(i)
+        if key in ("watch", "inventory"):
+            return await collection(i, key)
+        tips = [
+            "**Values** · Search by name or shortcut.",
+            "**Calculator** · Enter both sides to check a trade.",
+            "**Rooms** · Join the lobby, then use /vc. More opens quick setup and settings.",
+        ]
+        for flag, tip in [
+            ("compare", "/compare · Check two units side by side."),
+            ("watch", "/watchlist · Manage price alerts."),
+            ("inventory", "/inventory · Track your units."),
+            ("squads", "**Find squad** · Browse groups here or recruit from your room."),
+        ]:
+            if pref(gid, flag):
+                tips.append(tip)
+        await i.response.send_message("\n".join(tips), ephemeral=True)
+
+
+def edit_collection(gid, uid, kind, key=None, qty=None):
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        args = (gid, uid, kind)
+        rows = dict(
+            db.execute("SELECT unit,amount FROM collections WHERE guild=? AND member=? AND kind=?", args)
+        )
+        if key is not None:
+            if kind == "watch":
+                qty = None if key in rows else VALUE_ITEMS_CACHE[key]["value_text"]
+            if not qty:
+                db.execute(
+                    "DELETE FROM collections WHERE guild=? AND member=? AND kind=? AND unit=?",
+                    (gid, uid, kind, key),
+                )
+                rows.pop(key, None)
+            else:
+                limit = pref(gid, "watch_limit") if kind == "watch" else 25
+                require(key in rows or len(rows) < limit, f"Limit reached ({limit}). Remove a unit first.")
+                db.execute(
+                    "INSERT OR REPLACE INTO collections VALUES(?,?,?,?,?)", (gid, uid, kind, key, str(qty))
+                )
+                rows[key] = str(qty)
+        return rows
+
+
+def holdings(rows):
+    low = high = 0
+    unknown = 0
+    lines = []
+    for key, n in rows.items():
+        item = VALUE_ITEMS_CACHE.get(key)
+        price = item["value_text"] if item else "Unavailable"
+        a, b, _ = parse_value_range(price)
+        if a is None:
+            unknown += int(n)
+        else:
+            low += a * int(n)
+            high += b * int(n)
+        lines.append(f"{n} × **{(item or {}).get('name', key)[:70]}** · {price[:30]}")
+    value = f"{low:,.0f}" if low == high else f"{low:,.0f} – {high:,.0f}"
+    if unknown:
+        value += f"  ·  {unknown} unpriced"
+    return discord.Embed(
+        title=f"Inventory · {value}", description="\n".join(lines) or "No units saved.", color=0x5084CB
+    )
+
+
+async def collection(i, kind, key=None, qty=None):
+    gid = i.guild.id
+    if kind != "watch" or key is not None:
+        enabled(gid, kind)
+    await i.response.defer(ephemeral=True, thinking=True)
+    rows = await asyncio.to_thread(edit_collection, gid, i.user.id, kind, key, qty)
+    view = SafeView(timeout=300)
+    if kind == "inventory":
+        card = holdings(rows)
+
+        async def edit(j):
+            await j.response.send_modal(InventoryModal())
+
+        room_button(view, 0, "Set quantity", None, edit, PRIMARY)
+    else:
+        text = []
+        for k in rows:
+            unit = VALUE_ITEMS_CACHE.get(k)
+            text.append(
+                f"**{unit['name'][:70]}** · {unit['value_text'][:30]}" if unit else k[:70] + " · unavailable"
+            )
+        card = discord.Embed(
+            title="Price alerts", description="\n".join(text) or "No alerts set.", color=0x5084CB
+        )
+        card.set_footer(text="DMs for base price changes only. Select a unit to unsubscribe.")
+    if rows:
+        keys = list(rows)
+        menu = discord.ui.Select(
+            placeholder="Remove a unit",
+            row=1,
+            options=[
+                discord.SelectOption(label=VALUE_ITEMS_CACHE.get(k, {}).get("name", k)[:100], value=str(n))
+                for n, k in enumerate(keys)
+            ],
+        )
+
+        async def remove(j):
+            selected = keys[int(menu.values[0])]
+            await j.response.defer()
+            await asyncio.to_thread(
+                sql,
+                "DELETE FROM collections WHERE guild=? AND member=? AND kind=? AND unit=?",
+                (gid, j.user.id, kind, selected),
+            )
+            await j.edit_original_response(
+                content="Removed. Reopen the list for current totals.", embed=None, view=None
+            )
+
+        menu.callback = remove
+        view.add_item(menu)
+    await i.followup.send(embed=card, view=view, ephemeral=True)
+
+
+class InventoryModal(SafeModal, title="Update inventory"):
+    unit = discord.ui.TextInput(label="Unit", max_length=80)
+    qty = discord.ui.TextInput(label="Quantity (0 removes)", default="1", max_length=4)
+
+    async def on_submit(self, i):
+        item = find_value_item(self.unit.value)
+        require(item and self.qty.value.isdecimal(), "Enter a valid unit and quantity.")
+        await collection(i, "inventory", item["item_key"], int(self.qty.value))
+
+
+@bot.tree.command(
+    name="inventory", description="View your private collection or set a unit quantity (0 removes)"
+)
+@app_commands.autocomplete(unit=unit_name_autocomplete)
+async def inventory_cmd(
+    interaction: discord.Interaction,
+    unit: Optional[str] = None,
+    quantity: Optional[app_commands.Range[int, 0, 9999]] = None,
+):
+    enabled(interaction.guild.id, "inventory")
+    if unit is None:
+        require(quantity is None, "Choose a unit first.")
+        return await collection(interaction, "inventory")
+    item = find_value_item(unit)
+    require(item, "Unit not found.")
+    if quantity is None:
+        modal = InventoryModal()
+        modal.unit.default = item["name"]
+        return await interaction.response.send_modal(modal)
+    await collection(interaction, "inventory", item["item_key"], quantity)
+
+
+@bot.tree.command(name="compare", description="Compare two units side by side")
+@app_commands.autocomplete(first=unit_name_autocomplete, second=unit_name_autocomplete)
+async def compare_cmd(interaction: discord.Interaction, first: str, second: str):
+    enabled(interaction.guild.id, "compare")
+    card = discord.Embed(title="Unit comparison", color=0x5084CB)
+    prices = []
+    for name in (first, second):
+        item = find_value_item(name)
+        require(item, "Unit not found. Try the suggested names.")
+        prices.append(parse_numeric_value(item["value_text"]))
+        card.add_field(
+            name=item["name"],
+            value=f"**{item['value_text']}**\nDemand · {item['demand_text']}\n{item['stability_text']}",
+        )
+    if None not in prices:
+        card.set_footer(text=f"First minus second · {prices[0] - prices[1]:+,.0f} (range midpoints)")
+    await interaction.response.send_message(embed=card, ephemeral=True)
+
+
+def history_chart(item):
+    rows = sql(
+        """SELECT old_val,new_val,changed_at FROM value_history
+                  WHERE item_name=? AND field_changed='Value' ORDER BY id DESC LIMIT 20""",
+        (item["name"],),
+    )
+    values = (
+        ([rows[-1][0]] + [x[1] for x in reversed(rows)])
+        if rows
+        else [item.get("prev_value_text"), item["value_text"]]
+    )
+    nums = [n for price in values if (n := parse_numeric_value(price)) is not None]
+    chart = "Waiting for more prices."
+    if len(nums) > 1:
+        lo, hi = min(nums), max(nums)
+        chart = "".join("▁▂▃▄▅▆▇█"[round(7 * (n - lo) / (hi - lo)) if hi != lo else 3] for n in nums)
+        chart += f"\n{nums[0]:,.0f} → {nums[-1]:,.0f}"
+    details = "\n".join(f"<t:{ts}:d>   {a[:40]} → {b[:40]}" for a, b, ts in rows[:6])
+    return discord.Embed(
+        title=item["name"] + " · Price history", description=chart + "\n\n" + details, color=0x5084CB
+    )
+
+
+async def calculator(i, unit=""):
+    require(not check_calc_cooldown(i.user.id), "Wait a moment before calculating again.")
+    modal = TradeCalcModal(author_id=i.user.id, default_give=unit)
+    modal.private = True
+    await i.response.send_modal(modal)
+
+
+class UnitTools(SafeView):
+    def __init__(self, gid, item, url, partner=None):
+        super().__init__(timeout=600)
+        self.key = item["item_key"]
+        self.phrase = (partner["display_name"] + " " if partner else "") + item["name"]
+        for k, label in [("history", "History"), ("calc", "Calculate"), ("watch", "Toggle DM alerts")]:
+            if k == "calc" or pref(gid, k):
+                btn = discord.ui.Button(
+                    label=label, style=PRIMARY if k == "calc" else GRAY, custom_id="unit:" + k, row=0
+                )
+                btn.callback = partial(self.click, k)
+                self.add_item(btn)
+        if url and valid_site(url):
+            self.add_item(discord.ui.Button(label="Full list", url=url, row=1))
+
+    async def click(self, k, i):
+        if k != "calc":
+            enabled(i.guild.id, k)
+        item = VALUE_ITEMS_CACHE.get(self.key)
+        require(item, "Unit no longer listed.")
+        if k == "calc":
+            return await calculator(i, self.phrase)
+        if k == "history":
+            card = await asyncio.to_thread(history_chart, item)
+            return await i.response.send_message(embed=card, ephemeral=True)
+        await collection(i, "watch", self.key)
+
+
+@tasks.loop(minutes=2)
+async def price_alerts():
+    if not bot.is_ready():
+        return
+    try:
+        await deliver_alerts()
+    except Exception as exc:
+        report("price alerts", exc)
+
+
+async def deliver_alerts():
+    rows = await asyncio.to_thread(sql, "SELECT guild,member,unit,amount FROM collections WHERE kind='watch'")
+    changes = {}
+    for gid, uid, key, old in rows:
+        item = VALUE_ITEMS_CACHE.get(key)
+        if item and pref(gid, "watch") and old != item["value_text"]:
+            changes.setdefault((gid, uid), []).append((key, old, item["value_text"], item["name"]))
+    for (gid, uid), updates in changes.items():
+        guild = bot.get_guild(gid)
+        member = guild and guild.get_member(uid)
+        if not member or not pref(gid, "watch"):
+            continue
+        current = await asyncio.to_thread(edit_collection, gid, uid, "watch")
+        updates = [x for x in updates if current.get(x[0]) == x[1]][:12]
+        if not updates:
+            continue
+        lines = [f"{name[:60]} · {old[:24]} → {new[:24]}" for _, old, new, name in updates]
+        try:
+            if ("dm-alert", gid, uid) in COOLDOWN:
+                continue
+            await member.send(
+                f"**{guild.name} · Price update**\n"
+                + "\n".join(lines)[:1650]
+                + "\nManage alerts in /watchlist."
+            )
+        except discord.HTTPException:
+            COOLDOWN[("dm-alert", gid, uid)] = time.time() + 3600
+            continue
+        for key, old, new, _ in updates:
+            await asyncio.to_thread(
+                sql,
+                "UPDATE collections SET amount=? WHERE guild=? AND member=? AND kind='watch' AND unit=? AND amount=?",
+                (new, gid, uid, key, old),
+            )
+
+
+@bot.tree.command(name="watchlist", description="Manage your private price alerts")
+async def watch_cmd(interaction: discord.Interaction):
+    await collection(interaction, "watch")
+
+
 @bot.tree.command(name="value", description="Check the current value, partner sign value, demand & stability of any unit")
 @app_commands.describe(
     unit="Unit name or shortcut (e.g. Baker, UTTV, UTC, Pharaoh Cameraman)",
@@ -8100,8 +8861,9 @@ async def value_cmd(
         )
     site_url = get_guild_settings(interaction.guild.id)["value_list_url"] if interaction.guild else DEFAULT_VALUE_LIST_URL
     embed = build_unit_value_embed(interaction.guild, item, site_url, partner=partner)
-    view = build_link_view("Open Full Value List", site_url)
+    view = UnitTools(interaction.guild.id,item,site_url,partner)
     await interaction.response.send_message(embed=embed, view=view, ephemeral=not public)
+    await track_usage(interaction.guild.id,interaction.user.id,"unit/"+item["name"])
 
 
 @bot.tree.command(name="signs", description="View all tracked Partner Sign percentages")
@@ -8803,22 +9565,24 @@ async def reaction_role_require_cmd(interaction: discord.Interaction, message: s
     )
 
 
-def record_usage(gid, uid, metric):
+def record_usage(gid, uid, metric, hits=1):
     day = int(time.time() // 86400)
     with get_db() as db:
         key = db.execute("SELECT meta_value FROM bot_meta WHERE meta_key='usage_key'").fetchone()[0]
         visitor = hashlib.blake2b(f"{gid}/{uid}".encode(), key=bytes.fromhex(key), digest_size=16).hexdigest()
-        db.execute("""INSERT INTO usage_daily VALUES(?,?,?,?,1)
-                      ON CONFLICT(day,guild,metric,visitor) DO UPDATE SET hits=hits+1""",
-                   (day, gid, metric, visitor))
-        db.execute("DELETE FROM usage_daily WHERE day < ?", (day-29,))
+        db.execute(
+            """INSERT INTO usage_daily VALUES(?,?,?,?,?)
+                      ON CONFLICT(day,guild,metric,visitor) DO UPDATE SET hits=hits+excluded.hits""",
+            (day, gid, metric, visitor, hits),
+        )
+        db.execute("DELETE FROM usage_daily WHERE day < ?", (day - 29,))
 
 
-async def track_usage(gid, uid, metric):
-    if uid == BOT_OWNER_ID:
+async def track_usage(gid, uid, metric, hits=1):
+    if uid == BOT_OWNER_ID or not pref(gid, "metrics"):
         return
     try:
-        await asyncio.to_thread(record_usage, gid, uid, metric)
+        await asyncio.to_thread(record_usage, gid, uid, metric, hits)
     except sqlite3.Error as exc:
         print(f"[Usage] Write failed ({type(exc).__name__})")
 
@@ -8829,28 +9593,93 @@ async def on_app_command_completion(interaction, command):
         await track_usage(interaction.guild_id, interaction.user.id, "cmd/" + command.qualified_name)
 
 
+@bot.listen()
+async def on_interaction(interaction):
+    if (
+        not interaction.guild_id
+        or interaction.type != discord.InteractionType.component
+        or interaction.user.bot
+    ):
+        return
+    key = interaction.data.get("custom_id", "")
+    if key.startswith(("hub:", "jtc3:", "jtc2:knock:", "val_hub:", "squad:", "unit:")):
+        await track_usage(interaction.guild_id, interaction.user.id, "button/" + key)
+
+
 def usage_report(gid):
     day = int(time.time() // 86400)
     start = int(get_bot_meta("usage_start"))
-    embed = discord.Embed(title="Private usage • This server", color=0x5865F2,
-                          description=f"Tracking since <t:{start}:f>\nCounts include repeat visits. Owner excluded.")
+    embed = discord.Embed(
+        title="Private usage • This server",
+        color=0x5865F2,
+        description=f"Tracking since <t:{start}:f>\nCounts include repeat visits. Owner excluded.",
+    )
     with get_db() as db:
         for days, label in ((1, "Today"), (7, "7 days"), (30, "30 days")):
-            params = (gid, day-days+1, day)
-            counts = dict(db.execute("""SELECT metric, sum(hits) FROM usage_daily
-                WHERE guild=? AND day BETWEEN ? AND ? GROUP BY metric ORDER BY sum(hits) DESC, metric""", params))
-            users, speakers = db.execute("""SELECT count(DISTINCT CASE WHEN metric LIKE 'cmd/%' THEN visitor END),
+            params = (gid, day - days + 1, day)
+            counts = dict(
+                db.execute(
+                    """SELECT metric, sum(hits) FROM usage_daily
+                WHERE guild=? AND day BETWEEN ? AND ? GROUP BY metric ORDER BY sum(hits) DESC, metric""",
+                    params,
+                )
+            )
+            users, speakers = db.execute(
+                """SELECT count(DISTINCT CASE WHEN metric LIKE 'cmd/%' THEN visitor END),
                 count(DISTINCT CASE WHEN metric IN ('created','guest','return') THEN visitor END)
-                FROM usage_daily WHERE guild=? AND day BETWEEN ? AND ?""", params).fetchone()
-            cmds = [(k[4:], v) for k,v in counts.items() if k.startswith("cmd/")]
-            embed.add_field(name=label, value=(
-                f"**{sum(v for _,v in cmds):,}** commands\n{users:,} command users\n\n"
-                f"**{speakers:,}** voice users\n{counts.get('trigger',0):,} lobby entries\n"
-                f"{counts.get('created',0):,} rooms created\n{counts.get('guest',0):,} guest joins\n"
-                f"{counts.get('return',0):,} host returns"))
+                FROM usage_daily WHERE guild=? AND day BETWEEN ? AND ?""",
+                params,
+            ).fetchone()
+            cmds = [(k[4:], v) for k, v in counts.items() if k.startswith("cmd/")]
+            embed.add_field(
+                name=label,
+                value=(
+                    f"**{sum(v for _, v in cmds):,}** commands\n{users:,} command users\n\n"
+                    f"**{speakers:,}** voice users\n{counts.get('trigger', 0):,} lobby entries\n"
+                    f"{counts.get('created', 0):,} rooms created\n{counts.get('guest', 0):,} guest joins\n"
+                    f"{counts.get('return', 0):,} host returns"
+                ),
+            )
             if days == 30:
-                top = "\n".join(f"{name}  ·  **{n:,}**" for name,n in cmds[:5])
-                embed.add_field(name="Top commands • 30 days", value=top or "No commands recorded yet.", inline=False)
+                top = "\n".join(f"{name}  ·  **{n:,}**" for name, n in cmds[:5])
+                embed.add_field(
+                    name="Top commands • 30 days", value=top or "No commands recorded yet.", inline=False
+                )
+        closed = counts.get("closed", 0)
+        details = "No completed rooms yet."
+        if closed:
+            details = (
+                f"{closed:,} closed · {counts.get('duration', 0) / closed / 60:.1f} min average · "
+                f"{counts.get('social', 0) / closed:.0%} with guests"
+            )
+        matched = db.execute(
+            """SELECT count(DISTINCT visitor) FROM usage_daily WHERE guild=?
+                             AND day BETWEEN ? AND ? AND metric='matched'""",
+            params,
+        ).fetchone()[0]
+        embed.add_field(
+            name="Rooms · 30 days",
+            value=f"{details}\nLFG joins within 5 min · {matched} unique",
+            inline=False,
+        )
+        new, returned = db.execute(
+            """WITH first_seen AS (
+            SELECT visitor,min(day) AS first_day FROM usage_daily WHERE guild=? AND day BETWEEN ? AND ?
+            GROUP BY visitor)
+            SELECT count(*),sum(EXISTS(SELECT 1 FROM usage_daily u WHERE u.guild=? AND u.visitor=f.visitor
+            AND u.day=f.first_day+1)) FROM first_seen f WHERE first_day=?""",
+            (*params, gid, day - 1),
+        ).fetchone()
+        embed.add_field(
+            name="First seen yesterday · 30-day window",
+            value=f"{new} new · {returned or 0} came back today",
+            inline=False,
+        )
+        for prefix, label in [("unit/", "Unit searches"), ("button/", "Control clicks")]:
+            lines = [
+                f"{k[len(prefix) :].split(':')[-1]} · {v}" for k, v in counts.items() if k.startswith(prefix)
+            ]
+            embed.add_field(name=label + " · 30 days", value="\n".join(lines[:5]) or "No activity yet.")
     embed.set_footer(text="UTC calendar days • Unique users per period • No message content")
     return embed
 
@@ -8881,7 +9710,7 @@ async def stats_cmd(interaction: discord.Interaction):
     embed.add_field(name="🔊 Temp Voices / 📣 LFG", value=f"`{len(TEMP_VOICE_CACHE)}` / `{active_lfgs}`", inline=True)
     embed.add_field(name="🌟 Showcased Ideas", value=f"`{total_ideas}`", inline=True)
     embed.add_field(name="📊 Active Polls", value=f"`{active_polls}`", inline=True)
-    if interaction.user.id == BOT_OWNER_ID and interaction.guild_id:
+    if interaction.user.id == BOT_OWNER_ID and interaction.guild_id and pref(interaction.guild_id,"metrics"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         report = await asyncio.to_thread(usage_report, interaction.guild_id)
         return await interaction.followup.send(embeds=[embed, report], ephemeral=True)
@@ -9425,6 +10254,7 @@ async def on_ready():
     if bot.get_guild(1553056911023153202):
         await asyncio.to_thread(apply_dec29_report)
         print("[Usage] Private stats ready")
+    print("[Tools] Hub, squads and collection ready")
     current_sig = compute_command_tree_signature()
     saved_sig = await asyncio.to_thread(get_bot_meta,"command_tree_sig")
     if current_sig != saved_sig and bot.guilds:
@@ -9484,11 +10314,14 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
         room = TEMP_VOICE_CACHE.get(after.channel.id)
         if room and room["owner_id"] != member.id:
             await track_usage(g.id, member.id, "guest")
+            if LFG_INTEREST.pop((after.channel.id,member.id),0)>time.time():
+                await track_usage(g.id,member.id,"matched")
         elif room and (not before.channel or before.channel.id != get_guild_settings(g.id).get("jtc_channel_id")):
             await track_usage(g.id, member.id, "return")
     for ch,action in ((before.channel,"Left"),(after.channel,"Joined")):
         if ch and ch.id in TEMP_VOICE_CACHE:
-            await reconcile(g,ch.id,f"{action} <@{member.id}>")
+            guest = action=="Joined" and member.id not in (TEMP_VOICE_CACHE[ch.id]["owner_id"],BOT_OWNER_ID)
+            await reconcile(g,ch.id,f"{action} <@{member.id}>",guest=guest)
     if after.channel and after.channel.id==get_guild_settings(g.id).get("jtc_channel_id"):
         await asyncio.gather(handle_join_to_create(member,after.channel), track_usage(g.id, member.id, "trigger"))
 
