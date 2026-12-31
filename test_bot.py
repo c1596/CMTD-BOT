@@ -259,7 +259,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             await self.act("Accept")
 
     async def test_views(self):
-        with patch.object(b.price_alerts, "start"), patch.object(b.voice_sweep, "start"), patch.object(b.background_scheduler, "start"):
+        with patch.object(b.voice_rewards,"start"), patch.object(b.price_alerts, "start"), patch.object(b.voice_sweep, "start"), patch.object(b.background_scheduler, "start"):
             await b.bot.setup_hook()
         self.assertGreaterEqual(len(b.bot.persistent_views), 7)
         keys = [x.custom_id for v in b.bot.persistent_views for x in v.children if x.custom_id]
@@ -500,7 +500,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         view = b.QuickRoom(self.vc, self.r, self.i.user)
         self.assertIn("Duo · 2", [getattr(v, "label", None) for v in view.children])
         guest = b.QuickRoom(self.vc, self.r, self.users[11])
-        self.assertEqual([v.label for v in guest.children], ["Watch Together", "Report"])
+        self.assertEqual([v.label for v in guest.children], ["Watch Together", "Report", "My level"])
         with patch.object(b, "queue_refresh"):
             await view.children[0].callback(self.i)
         self.assertEqual(b.TEMP_VOICE_CACHE[92]["cfg"]["limit"], 2)
@@ -508,7 +508,7 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             b.VOICE_OPTIONS,
             {17: {"tools": {"themes": False, "quick": False, "ghost": False, "friends": False}}},
         ):
-            self.assertEqual(len(b.QuickRoom(self.vc, self.r, self.i.user).children), 4)
+            self.assertEqual(len(b.QuickRoom(self.vc, self.r, self.i.user).children), 5)
             with self.assertRaises(b.RoomError):
                 await self.act("Hide / Show")
             with self.assertRaises(b.RoomError):
@@ -543,6 +543,9 @@ class Checks(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(b.TEMP_VOICE_CACHE[92]["had_guest"])
         await b.retire(self.g, 92)
         self.assertIn("100% with guests", b.usage_report(17).fields[4].value)
+        samples = b.sql("SELECT hits FROM usage_daily WHERE guild=17 AND metric='guest_samples'")
+        self.assertEqual(samples, [(1,)])
+        self.assertIn("Rooms with guests · 1", b.usage_report(17).fields[-2].value)
 
     async def test_publish_squad(self):
         ch = MagicMock(spec=discord.TextChannel)
@@ -563,6 +566,166 @@ class Checks(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(b.sql("SELECT voice_channel_id FROM lfg_posts WHERE message_id=813"), [(92,)])
             await self.act("Hide / Show")
             self.assertFalse(b.sql("SELECT voice_channel_id FROM lfg_posts WHERE message_id=813"))
+
+    async def test_open_room_keeps_bans(self):
+        self.r["cfg"].update(locked=True, hidden=True)
+        self.r["bans"] = [15]
+        await self.act("Open room")
+        self.assertFalse(self.r["cfg"]["locked"] or self.r["cfg"]["hidden"])
+        self.assertEqual(self.r["bans"], [15])
+        self.assertFalse(self.vc.edit.await_args.kwargs["overwrites"][self.users[15]].connect)
+        self.i.user = self.users[12]
+        with self.assertRaises(b.RoomError):
+            await self.act("Open room")
+
+    async def test_invite_dm_and_cooldown(self):
+        m = self.users[13]
+        m.voice = None
+        m.send = AsyncMock()
+        with patch.object(b, "queue_refresh"):
+            await b.invite_member(self.i, 92, m, True)
+            with self.assertRaises(b.RoomError):
+                await b.invite_member(self.i, 92, m, True)
+        m.send.assert_awaited_once()
+        self.assertIn(13, b.TEMP_VOICE_CACHE[92]["permit"])
+        self.assertEqual(
+            m.send.await_args.kwargs["view"].children[0].url, "https://discord.com/channels/17/92"
+        )
+        with patch.dict(b.VOICE_OPTIONS, {17: {"activity": {"invite_dm": False}}}):
+            with self.assertRaises(b.RoomError):
+                await b.invite_member(self.i, 92, m, True)
+
+    async def test_link_does_not_grant(self):
+        self.r["cfg"]["locked"] = True
+        view = b.RoomInvite(self.vc, self.r, self.i.user)
+        self.assertEqual(len(view.to_components()), 2)
+        await view.link(self.i)
+        self.assertIn("channels/17/92", self.i.response.send_message.await_args.args[0])
+        self.assertTrue(self.i.response.send_message.await_args.kwargs["ephemeral"])
+        self.assertFalse(self.r["permit"])
+        self.vc.edit.assert_not_awaited()
+
+    async def test_activity_panel(self):
+        self.assertEqual(len(b.ActivityAdmin(17).to_components()), 4)
+        self.assertEqual(len(b.ActivityDefaults(17).to_components()), 5)
+        self.assertEqual(b.clean_voice(b.activity(17, "lobby_name")), "➕ Create Your Voice")
+        with patch.dict(b.VOICE_OPTIONS, {17: {"activity": {"role_ids": [110, 0, 0]}}}):
+            self.assertEqual(len(b.RewardRoles(17).to_components()), 3)
+        with self.assertRaises(b.RoomError):
+            await b.ActivityAdmin(17).interaction_check(self.i)
+        await b.set_activity(417, daily_cap=88, levels=False)
+        b.load_voice_options()
+        self.assertEqual(b.activity(417, "daily_cap"), 88)
+        self.assertFalse(b.activity(417, "levels"))
+
+    async def test_guide_reuses_message(self):
+        guild = MagicMock()
+        guild.id = 889
+        lobby = MagicMock(spec=discord.VoiceChannel, id=880, mention="<#880>")
+        ch = MagicMock(spec=discord.TextChannel, id=881)
+        guild.get_channel.side_effect = {880: lobby, 881: ch}.get
+        ch.send = AsyncMock(return_value=NS(id=8181))
+        msg = NS(edit=AsyncMock(), delete=AsyncMock())
+        ch.get_partial_message.return_value = msg
+        with patch.object(b, "get_guild_settings", return_value={"jtc_channel_id": 880}):
+            await b.manage_guide(guild, ch)
+            await b.manage_guide(guild, ch)
+            ch.send.assert_awaited_once()
+            msg.edit.assert_awaited_once()
+            self.assertEqual(
+                msg.edit.await_args.kwargs["view"].children[0].url, "https://discord.com/channels/889/880"
+            )
+            await b.manage_guide(guild)
+            msg.delete.assert_awaited_once()
+
+    async def test_rewards_only_shared_voice(self):
+        members = [self.users[10], self.users[11]]
+        self.vc.members = members + [self.g.me]
+        for m in members:
+            m.voice = NS(channel=self.vc, self_deaf=False, deaf=False, suppress=False)
+        self.assertEqual(b.eligible_voice(self.vc), {10, 11})
+        with patch.dict(b.VOICE_SAMPLES, {}, clear=True):
+            self.assertEqual(b.sample_voice(17, 92, {10, 11}, 100), [])
+            self.assertEqual(dict(b.sample_voice(17, 92, {10, 11}, 130)), {10: 30, 11: 30})
+            self.assertEqual(b.sample_voice(17, 92, {10, 11}, 300), [])
+            before = members[1].voice
+            members[1].voice = NS(channel=self.vc, self_deaf=True, deaf=False, suppress=False)
+            b.reset_voice_interval(members[1], before, members[1].voice)
+            self.assertFalse(b.eligible_voice(self.vc))
+            self.assertFalse(b.VOICE_SAMPLES)
+        self.g.afk_channel = self.vc
+        self.assertFalse(b.eligible_voice(self.vc))
+
+    async def test_level_cap_rollover_and_style(self):
+        day = int(time.time() // 86400)
+        b.sql("DELETE FROM voice_levels WHERE guild=17")
+        b.credit_voice(17, [(10, 1790)], day, 30)
+        b.credit_voice(17, [(10, 60)], day, 30)
+        self.assertEqual(b.level_progress(17, 10)[:3], (1800, day, 1800))
+        await b.show_level(self.i)
+        view = self.i.response.send_message.await_args.kwargs["view"]
+        self.assertEqual([opt.label for opt in view.children[0].options], ["Default", "Lagoon"])
+        self.assertEqual(b.credit_voice(17, [(10, 30)], day + 1, 30), {10: 1830})
+        with patch.dict(b.VOICE_STYLES, {(17, 10): "Lagoon"}):
+            self.assertEqual(b.panel(self.r, self.vc).colour.value, 0x189FAD)
+
+    async def test_cosmetic_grants(self):
+        role = MagicMock(spec=discord.Role)
+        role.id, role.guild, role.permissions, role.managed = 250, self.g, discord.Permissions.none(), False
+        role.is_default.return_value = False
+        role.is_assignable.return_value = True
+        self.g.get_role.return_value = role
+        self.g.me.guild_permissions.manage_roles = True
+        self.g.channels = [self.vc]
+        self.vc.overwrites_for.return_value = discord.PermissionOverwrite()
+        self.assertTrue(b.cosmetic_role(self.g, role))
+        self.vc.overwrites_for.return_value = discord.PermissionOverwrite(view_channel=True)
+        self.assertFalse(b.cosmetic_role(self.g, role))
+        self.vc.overwrites_for.return_value = discord.PermissionOverwrite()
+        role.permissions.administrator = True
+        self.assertFalse(b.cosmetic_role(self.g, role))
+        role.permissions.administrator = False
+        self.i.user.add_roles = AsyncMock()
+        await b.award_roles(self.g, {10: 1800})
+        self.i.user.add_roles.assert_not_awaited()
+        with patch.dict(b.VOICE_OPTIONS, {17: {"activity": {"role_rewards": True, "role_ids": [250, 0, 0]}}}):
+            await b.award_roles(self.g, {10: 1799})
+            self.i.user.add_roles.assert_not_awaited()
+            await b.award_roles(self.g, {10: 1800})
+            self.i.user.add_roles.assert_awaited_once()
+
+    async def test_value_post_shortcuts(self):
+        v = b.ValueChangelogVoteView(4, 2, 17)
+        self.assertEqual([len(x["components"]) for x in v.to_components()], [2, 2])
+        self.assertTrue(b.PostActions().is_persistent())
+        await v.children[2].callback(self.i)
+        self.assertIsInstance(self.i.response.send_modal.await_args.args[0], b.QuickValueLookupModal)
+        with patch.dict(b.VOICE_OPTIONS, {17: {"activity": {"post_buttons": False}}}):
+            self.assertEqual(len(b.ValueChangelogVoteView(4, 2, 17).children), 2)
+            with self.assertRaises(b.RoomError):
+                await v.children[2].callback(self.i)
+
+    async def test_value_replies_opt_in(self):
+        msg = NS(id=67889, guild=self.g, edited_at=None, author=self.i.user, reply=AsyncMock())
+        with patch.object(b, "import_value_message", return_value=True):
+            await b.sync_value_channel(None, msg)
+            msg.reply.assert_not_awaited()
+            with patch.dict(b.VOICE_OPTIONS, {17: {"activity": {"post_reply": True}}}):
+                await b.sync_value_channel(None, msg)
+                msg.edited_at = True
+                await b.sync_value_channel(None, msg)
+                msg.reply.assert_awaited_once()
+
+    async def test_hourly_counts(self):
+        now = 20000 * 86400 + 12 * 3600
+        with b.get_db() as db:
+            b.record_hour(db, 617, "created", now - 3600, 4)
+            b.record_hour(db, 617, "guest", now - 86400 - 3600, 3)
+            b.record_hour(db, 617, "duration", now - 3600, 1000)
+            b.record_hour(db, 617, "cmd/value", now + 1, 5)
+            b.record_hour(db, 618, "guest", now - 3600, 3)
+            self.assertIn("4 today / 3 yesterday (+1)", b.hourly_activity(db, 617, now))
+            self.assertIn("No completed hours", b.hourly_activity(db, 617, now - 43200))
 
 
 class SuiteTests(unittest.IsolatedAsyncioTestCase):

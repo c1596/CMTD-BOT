@@ -150,6 +150,11 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS collections (
             guild INTEGER, member INTEGER, kind TEXT, unit TEXT, amount TEXT,
             PRIMARY KEY(guild, member, kind, unit))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS voice_levels (
+            guild INTEGER, member INTEGER, seconds INTEGER DEFAULT 0, day INTEGER DEFAULT 0,
+            today INTEGER DEFAULT 0, style TEXT DEFAULT 'Default', PRIMARY KEY(guild,member))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS usage_hours (
+            day INTEGER,hour INTEGER,guild INTEGER,hits INTEGER,PRIMARY KEY(day,hour,guild))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS usage_daily (
             day INTEGER, guild INTEGER, metric TEXT, visitor TEXT, hits INTEGER NOT NULL,
             PRIMARY KEY(day, guild, metric, visitor))""")
@@ -545,6 +550,8 @@ def init_db():
                      (secrets.token_hex(32),))
         conn.execute("INSERT OR IGNORE INTO bot_meta(meta_key,meta_value) VALUES('usage_start',?)",
                      (str(int(time.time())),))
+        conn.execute("INSERT OR IGNORE INTO bot_meta(meta_key,meta_value) VALUES('hours_start',?)",(str(int(time.time())),))
+        conn.execute("DELETE FROM usage_hours WHERE day < ?",(int(time.time()//86400)-29,))
         conn.execute("DELETE FROM usage_daily WHERE day < ?", (int(time.time() // 86400)-29,))
         conn.commit()
     print(f"[Database] Ready (WAL Mode) at: {DB_PATH}")
@@ -2073,12 +2080,20 @@ async def import_value_message(message):
     if changes:
         await asyncio.to_thread(set_bot_meta, key, f"{version[0]}:{version[1]}")
         print(f"[ValueChannel] Imported {len(changes)} units from {message.id}")
+        return True
 
 
 async def sync_value_channel(channel, message=None):
     async with value_channel_lock:
         if message:
-            await import_value_message(message)
+            imported=await import_value_message(message)
+            if (imported and not message.edited_at and activity(message.guild.id,"post_buttons")
+                    and activity(message.guild.id,"post_reply")):
+                try:
+                    await message.reply(view=PostActions(),mention_author=False,
+                                        allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException as exc:
+                    report("value shortcuts",exc)
         elif isinstance(channel, discord.TextChannel):
             try:
                 recent = [m async for m in channel.history(limit=50)]
@@ -2634,7 +2649,7 @@ def get_value_post_vote_counts(message_id: int) -> Tuple[int, int]:
 
 
 class ValueChangelogVoteView(SafeView):
-    def __init__(self, up_count: int = 0, down_count: int = 0):
+    def __init__(self, up_count: int = 0, down_count: int = 0, gid=None):
         super().__init__(timeout=None)
         total = up_count + down_count
         up_pct = round((up_count / total) * 100) if total > 0 else 0
@@ -2656,6 +2671,8 @@ class ValueChangelogVoteView(SafeView):
         down_btn.callback = self.on_vote_down
         self.add_item(up_btn)
         self.add_item(down_btn)
+        if gid and activity(gid,"post_buttons"):
+            add_post_actions(self)
 
     async def _handle_vote(self, interaction: discord.Interaction, vote_val: int):
         if not interaction.message:
@@ -2710,7 +2727,7 @@ def schedule_debounced_value_vote_refresh(message: discord.Message):
         await asyncio.sleep(1.5)
         try:
             up, down = await asyncio.to_thread(get_value_post_vote_counts,msg_id)
-            await message.edit(view=ValueChangelogVoteView(up_count=up, down_count=down))
+            await message.edit(view=ValueChangelogVoteView(up_count=up, down_count=down,gid=message.guild.id))
         except Exception:
             pass
         finally:
@@ -3251,6 +3268,7 @@ async def check_and_sync_member_clan_tag(member: discord.Member, settings: Dict[
 # -------------------------------------------------------------
 def warm_settings():
     load_voice_options()
+    VOICE_STYLES.update({(g,m):style for g,m,style in sql("SELECT guild,member,style FROM voice_levels WHERE style!='Default'")})
     for gid, in sql("SELECT guild_id FROM guild_settings"):
         get_guild_settings(gid)
 
@@ -3275,6 +3293,9 @@ class CommunityBot(commands.Bot):
     async def setup_hook(self):
         await asyncio.to_thread(warm_settings)
         self.add_view(ValueChangelogVoteView())
+        self.add_view(PostActions())
+        if not voice_rewards.is_running():
+            voice_rewards.start()
         self.add_view(SignChangelogVoteView())
         self.add_view(ValueHubView())
         self.add_view(KnockView())
@@ -3292,7 +3313,7 @@ class CommunityBot(commands.Bot):
 
     async def close(self):
         global HTTP_SESSION
-        for task in (voice_sweep,background_scheduler,price_alerts):
+        for task in (voice_sweep,background_scheduler,price_alerts,voice_rewards):
             task.cancel()
         for pool in (WFL_WORKERS,REFRESH,POLL_UPDATE_TASKS,SIGN_VOTE_UPDATE_TASKS,VALUE_VOTE_UPDATE_TASKS):
             for task in list(pool.values()):
@@ -4503,6 +4524,9 @@ async def retire(g, cid, channel=None):
         await track_usage(g.id,host,"duration",max(0,int(time.time())-ended["created_at"]))
         if ended.get("had_guest"):
             await track_usage(g.id,host,"social")
+            if "first_guest_delay" in ended and activity(g.id,"wait_stats"):
+                await track_usage(g.id,host,"guest_samples")
+                await track_usage(g.id,host,"guest_seconds",ended["first_guest_delay"])
     RESTORED.discard(cid)
     await delete_lfg_posts_for_voice(g, cid)
 
@@ -4589,6 +4613,10 @@ def panel(r, vc):
         text += f"\nOwner away • Claim opens <t:{until}:R>" if time.time() < until else "\nOwner away • Claim available"
     e = SizedEmbed(title=cfg["name"], description=text,
                    color=0xE2A44A if cfg["locked"] or cfg["hidden"] else 0x37BD97)
+    if activity(r["guild_id"],"levels") and activity(r["guild_id"],"styles"):
+        style=VOICE_STYLES.get((r["guild_id"],r["owner_id"]))
+        if style in ROOM_COLOURS and style!="Default":
+            e.colour=ROOM_COLOURS[style]
     e.add_field(name="Members", value=members)
     e.add_field(name="Access", value=f"{access_label} · {state}")
     e.set_footer(text="More for setup  ·  /vc for private controls")
@@ -4779,6 +4807,8 @@ async def reconcile(g, cid, event=None, guest=False):
             await retire(g, cid, vc)
             return
         if guest and pref(g.id,"metrics"):
+            if not r.get("had_guest") and activity(g.id,"wait_stats"):
+                r["first_guest_delay"]=max(0,now-r["created_at"])
             r["had_guest"] = True
         if event:
             record(r, event)
@@ -5168,17 +5198,8 @@ class VoiceControlView(SafeView):
                 "**Room settings**", view=RoomSettings(vc, r, i.user), ephemeral=True
             )
         if a == "Permit":
-            view = SafeView(timeout=90)
-            item = discord.ui.UserSelect(placeholder="Search the server to grant access")
-
-            async def submit(j):
-                await run_action(j, cid, a, item.values[0], replace=True)
-
-            item.callback = submit
-            view.add_item(item)
-            return await i.response.send_message(
-                "**Invite** · Grant access even when locked or hidden.", view=view, ephemeral=True
-            )
+            return await i.response.send_message("**Invite** · Choose a friend to grant access.",
+                view=RoomInvite(vc,r,i.user),ephemeral=True)
         if a == "Limit":
             view = SafeView(timeout=90)
 
@@ -5502,6 +5523,10 @@ async def change(i, vc, r, a, v):
     elif a in MEDIA:
         cfg[MEDIA[a]] = not cfg[MEDIA[a]]
         result = f"{a} is now {'on' if cfg[MEDIA[a]] else 'off'}."
+    elif a=="Open room":
+        require(uid==r["owner_id"] and activity(g.id,"open_room"),"Opening is disabled.")
+        cfg.update(locked=False,hidden=False)
+        result="Room open and visible. Blocks and bans still apply."
     elif a in ("Lock / Unlock", "Hide / Show"):
         k = "locked" if a.startswith("Lock") else "hidden"
         cfg[k] = not cfg[k]
@@ -7679,11 +7704,13 @@ class TempVoiceSetupView(SafeView):
     )
     async def select_jtc(self, interaction: discord.Interaction, select: discord.ui.ChannelSelect):
         vc_id = select.values[0].id
+        require(vc_id not in TEMP_VOICE_CACHE,"Select a permanent voice lobby.")
         await asyncio.to_thread(update_guild_settings,self.guild_id, jtc_channel_id=vc_id)
         await interaction.response.edit_message(
-            content=f"✅ Join-to-Create channel set to <#{vc_id}>.",
+            content=f"Lobby set to <#{vc_id}>. Open Tools → Activity for the guide.",
             view=self,
         )
+        await refresh_guide(interaction.guild)
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
@@ -7725,9 +7752,11 @@ class TempVoiceSetupView(SafeView):
     async def disable_jtc(self, interaction: discord.Interaction, button: discord.ui.Button):
         await asyncio.to_thread(update_guild_settings,self.guild_id, jtc_channel_id=None)
         await interaction.response.edit_message(
-            content="⚪ Temporary Voice Rooms disabled.",
+            content="Temporary rooms disabled.",
             view=self,
         )
+        if VOICE_OPTIONS.get(self.guild_id,{}).get("guide"):
+            await manage_guide(interaction.guild)
 
 
 class AntiScamSetupView(SafeView):
@@ -8293,6 +8322,638 @@ async def sync_hub(guild, destination=None, remove=False):
                     pass
 
 
+
+# Server activity settings. Publishing and channel edits require a separate admin action.
+ACTIVITY_OPTIONS = {
+    "links": "Copy room link",
+    "invite_dm": "Invite by DM",
+    "open_room": "Open to everyone",
+    "levels": "Voice levels",
+    "styles": "Level colours",
+    "role_rewards": "Cosmetic roles",
+    "post_buttons": "Tools on bot value posts",
+    "post_reply": "Reply to team value updates",
+    "hourly": "Hourly activity and comparison",
+    "wait_stats": "Time to first guest",
+}
+ACTIVITY_DEFAULTS = dict(
+    levels=True,
+    role_rewards=False,
+    post_reply=False,
+    level_minutes=30,
+    daily_cap=120,
+    tiers=[1, 3, 5],
+    role_ids=[0, 0, 0],
+    lobby_name="➕ Create Your Voice",
+    guide_text="Join the lobby to create a room. Invite a friend or choose Find squad. Use /vc for controls.",
+)
+ROOM_COLOURS = {"Default": 0, "Lagoon": 0x189FAD, "Iris": 0x8166D7, "Sunset": 0xDD7543}
+VOICE_SAMPLES = {}
+
+
+def activity(gid, key):
+    return VOICE_OPTIONS.get(gid, {}).get("activity", {}).get(key, ACTIVITY_DEFAULTS.get(key, True))
+
+
+async def set_activity(gid, **changes):
+    async with vc_lock(("activity", gid)):
+        old = VOICE_OPTIONS.get(gid, {}).get("activity", {})
+        await save_voice_option(gid, "activity", dict(old, **changes))
+        if "levels" in changes and changes["levels"] != old.get("levels", True):
+            for k in list(VOICE_SAMPLES):
+                if k[0] == gid:
+                    VOICE_SAMPLES.pop(k, None)
+        if any(k in changes and changes[k] != old.get(k, True) for k in ("styles", "levels")):
+            for cid, r in list(TEMP_VOICE_CACHE.items()):
+                if r["guild_id"] == gid:
+                    queue_refresh(cid)
+
+
+def lobby_channel(g):
+    cid = get_guild_settings(g.id).get("jtc_channel_id")
+    lobby = g.get_channel(cid) if cid else None
+    require(
+        isinstance(lobby, discord.VoiceChannel) and cid not in TEMP_VOICE_CACHE,
+        "Set a voice lobby in /panel → Voice + LFG first.",
+    )
+    return lobby
+
+
+def activity_summary(gid):
+    lobby = get_guild_settings(gid).get("jtc_channel_id")
+    guide = VOICE_OPTIONS.get(gid, {}).get("guide")
+    location = f"<#{lobby}>" if lobby else "Not set"
+    posted = f"<#{guide[0]}>" if guide else "Not published"
+    off = ", ".join(v for k, v in ACTIVITY_OPTIONS.items() if not activity(gid, k)) or "None"
+    return (
+        f"**Activity**\nLobby · {location}    Guide · {posted}\n"
+        f"Name · {activity(gid, 'lobby_name')}\n{activity(gid, 'guide_text')}\n\n"
+        f"Level every {activity(gid, 'level_minutes')} min · {activity(gid, 'daily_cap')} min/day\n"
+        f"Off · {off}\n\nSelect a text channel to publish the guide. Rename lobby edits the voice channel."
+    )
+
+
+async def manage_guide(g, dest=None):
+    async with vc_lock(("guide", g.id)):
+        previous = VOICE_OPTIONS.get(g.id, {}).get("guide")
+        old_channel = g.get_channel(previous[0]) if previous else None
+        old = old_channel.get_partial_message(previous[1]) if old_channel else None
+        if dest:
+            lobby = lobby_channel(g)
+            card = discord.Embed(
+                title="Create a voice room",
+                description=f"{lobby.mention}\n{activity(g.id, 'guide_text')}",
+                color=0x5084CB,
+            )
+            view = build_link_view("Open lobby", f"https://discord.com/channels/{g.id}/{lobby.id}")
+            if old and old_channel.id == dest.id:
+                try:
+                    await old.edit(embed=card, view=view)
+                    return
+                except discord.NotFound:
+                    old = None
+            sent = await dest.send(embed=card, view=view)
+            await save_voice_option(g.id, "guide", [dest.id, sent.id])
+        if old:
+            try:
+                await old.delete()
+            except discord.NotFound:
+                pass
+        if not dest:
+            await save_voice_option(g.id, "guide", None)
+
+
+async def refresh_guide(g):
+    guide = VOICE_OPTIONS.get(g.id, {}).get("guide")
+    if guide and get_guild_settings(g.id).get("jtc_channel_id"):
+        dest = g.get_channel(guide[0])
+        if dest:
+            await manage_guide(g, dest)
+
+
+class ActivityDefaults(SafeModal, title="Activity settings"):
+    def __init__(self, gid):
+        super().__init__()
+        self.gid = gid
+        self.fields = {}
+        for key, label, limit in [
+            ("lobby_name", "Lobby name", 90),
+            ("guide_text", "Guide text", 450),
+            ("level_minutes", "Minutes per level (5–600)", 3),
+            ("daily_cap", "Daily minutes (5–720)", 3),
+            ("tiers", "Role and colour levels (e.g. 1,3,5)", 14),
+        ]:
+            v = activity(gid, key)
+            field = discord.ui.TextInput(
+                label=label,
+                max_length=limit,
+                style=discord.TextStyle.paragraph if key == "guide_text" else discord.TextStyle.short,
+                default=",".join(map(str, v)) if isinstance(v, list) else str(v),
+            )
+            self.fields[key] = field
+            self.add_item(field)
+
+    async def on_submit(self, i):
+        check_voice_admin(i, self.gid)
+        opts = {k: v.value.strip() for k, v in self.fields.items()}
+        for k, hi in (("level_minutes", 600), ("daily_cap", 720)):
+            require(opts[k].isdecimal() and 5 <= int(opts[k]) <= hi, f"Choose 5–{hi} minutes.")
+            opts[k] = int(opts[k])
+        tiers = [x.strip() for x in opts["tiers"].split(",")]
+        require(
+            len(tiers) == 3 and all(x.isdecimal() and 1 <= int(x) <= 999 for x in tiers),
+            "Enter three levels from 1 to 999.",
+        )
+        opts["tiers"] = list(map(int, tiers))
+        require(opts["tiers"] == sorted(set(opts["tiers"])), "Role levels must increase.")
+        opts["lobby_name"] = clean_voice(opts["lobby_name"], 90, gid=i.guild.id)
+        require(opts["guide_text"], "Enter a short guide.")
+        await i.response.defer()
+        await set_activity(self.gid, **opts)
+        await refresh_guide(i.guild)
+        await i.edit_original_response(content=activity_summary(self.gid), view=ActivityAdmin(self.gid))
+
+
+def cosmetic_role(g, role, actor=None):
+    if not role or role.is_default() or not safe_role(role, actor) or role.permissions.value:
+        return False
+    s = get_guild_settings(g.id)
+    if role.id in get_value_manager_role_ids(g.id) or role.id in (
+        s.get("clan_tag_role_id"),
+        s.get("autorole_id"),
+        s.get("value_ping_role_id"),
+        s.get("booster_role_id"),
+    ):
+        return False
+    return not any(ch.overwrites_for(role).pair()[0].value for ch in g.channels)
+
+
+class RewardRoles(SafeView):
+    def __init__(self, gid):
+        super().__init__(timeout=240)
+        self.gid = gid
+        for n, level in enumerate(activity(gid, "tiers")):
+            rid = activity(gid, "role_ids")[n]
+            select = discord.ui.RoleSelect(
+                placeholder=f"Level {level} · select a cosmetic role",
+                row=n,
+                min_values=0,
+                max_values=1,
+                default_values=[discord.Object(rid, type=discord.Role)] if rid else [],
+            )
+            select.callback = partial(self.choose, n)
+            self.add_item(select)
+
+    async def choose(self, n, i):
+        check_voice_admin(i, self.gid)
+        values = i.data.get("values", [])
+        rid = int(values[0]) if values else 0
+        if rid:
+            require(
+                cosmetic_role(i.guild, i.guild.get_role(rid), i.user),
+                "Choose a lower, assignable role with no permissions or channel grants.",
+            )
+        await i.response.defer()
+        async with vc_lock(("reward_roles", self.gid)):
+            ids = activity(self.gid, "role_ids").copy()
+            ids[n] = rid
+            require(not rid or ids.count(rid) == 1, "Choose a different role for each tier.")
+            await set_activity(self.gid, role_ids=ids)
+        await i.edit_original_response(content=reward_summary(self.gid), view=RewardRoles(self.gid))
+
+
+def reward_summary(gid):
+    rows = [
+        f"Level {lvl} · " + (f"<@&{rid}>" if rid else "None")
+        for lvl, rid in zip(activity(gid, "tiers"), activity(gid, "role_ids"), strict=True)
+    ]
+    return (
+        "**Cosmetic roles**\n"
+        + "\n".join(rows)
+        + "\nEnable Cosmetic roles in Activity. Clear a selection to stop new grants. Existing roles stay."
+    )
+
+
+class ActivityAdmin(SafeView):
+    def __init__(self, gid):
+        super().__init__(timeout=300)
+        self.gid = gid
+        switches = discord.ui.Select(
+            placeholder="Enabled activity features",
+            min_values=0,
+            max_values=len(ACTIVITY_OPTIONS),
+            options=[
+                discord.SelectOption(label=v, value=k, default=activity(gid, k))
+                for k, v in ACTIVITY_OPTIONS.items()
+            ],
+            row=0,
+        )
+        switches.callback = self.switches
+        self.add_item(switches)
+        target = discord.ui.ChannelSelect(
+            placeholder="Publish guide in…", channel_types=[discord.ChannelType.text], row=1
+        )
+        target.callback = self.publish
+        self.add_item(target)
+        room_button(self, 2, "Edit defaults", None, self.defaults, PRIMARY)
+        room_button(self, 2, "Reward roles", None, self.roles)
+        room_button(self, 3, "Rename lobby", None, self.rename)
+        room_button(self, 3, "Remove guide", None, self.remove)
+
+    async def interaction_check(self, i):
+        check_voice_admin(i, self.gid)
+        return True
+
+    async def redraw(self, i):
+        await i.edit_original_response(content=activity_summary(self.gid), view=ActivityAdmin(self.gid))
+
+    async def switches(self, i):
+        await i.response.defer()
+        await set_activity(self.gid, **{k: k in i.data.get("values", []) for k in ACTIVITY_OPTIONS})
+        await self.redraw(i)
+
+    async def defaults(self, i):
+        await i.response.send_modal(ActivityDefaults(self.gid))
+
+    async def roles(self, i):
+        await i.response.send_message(reward_summary(self.gid), view=RewardRoles(self.gid), ephemeral=True)
+
+    async def publish(self, i):
+        ch = i.guild.get_channel(int(i.data["values"][0]))
+        require(
+            isinstance(ch, discord.TextChannel) and ch.permissions_for(i.user).send_messages,
+            "Choose a text channel where you can post.",
+        )
+        await i.response.defer()
+        await manage_guide(i.guild, ch)
+        await self.redraw(i)
+
+    async def remove(self, i):
+        await i.response.defer()
+        await manage_guide(i.guild)
+        await self.redraw(i)
+
+    async def rename(self, i):
+        lobby = lobby_channel(i.guild)
+        await i.response.defer(ephemeral=True, thinking=True)
+        name = clean_voice(activity(self.gid, "lobby_name"), 90, gid=self.gid)
+        if lobby.name != name:
+            cooldown(("rename_lobby", lobby.id), 300)
+            await lobby.edit(name=name, reason=f"Lobby setup by {i.user.id}")
+        await i.followup.send(f"Lobby · {lobby.mention}", ephemeral=True)
+
+
+VOICE_STYLES = {}
+
+
+def level_progress(gid, uid):
+    row = sql("SELECT seconds,day,today,style FROM voice_levels WHERE guild=? AND member=?", (gid, uid), True)
+    return row or (0, 0, 0, "Default")
+
+
+def eligible_voice(vc):
+    if vc.guild.afk_channel == vc:
+        return set()
+    ids = set()
+    for member in vc.members:
+        state = member.voice
+        if (
+            not member.bot
+            and state
+            and state.channel == vc
+            and not (state.self_deaf or state.deaf or state.suppress)
+        ):
+            ids.add(member.id)
+    return ids if len(ids) >= 2 else set()
+
+
+def sample_voice(gid, cid, ids, now):
+    increments = []
+    for uid in ids:
+        key = (gid, uid)
+        previous = VOICE_SAMPLES.get(key)
+        VOICE_SAMPLES[key] = (cid, now)
+        if previous and previous[0] == cid:
+            elapsed = now - previous[1]
+            if 0 < elapsed <= 45:
+                increments.append((uid, elapsed))
+    return increments
+
+
+def credit_voice(gid, increments, day, cap):
+    totals = {}
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        for uid, elapsed in increments:
+            row = db.execute(
+                "SELECT seconds,day,today FROM voice_levels WHERE guild=? AND member=?", (gid, uid)
+            ).fetchone()
+            seconds, old_day, today = row or (0, day, 0)
+            if day != old_day:
+                today = 0
+            gain = max(0, min(cap * 60 - today, elapsed))
+            totals[uid] = seconds + gain
+            if gain:
+                db.execute(
+                    """INSERT INTO voice_levels(guild,member,seconds,day,today) VALUES(?,?,?,?,?)
+                    ON CONFLICT(guild,member) DO UPDATE SET seconds=excluded.seconds,day=excluded.day,today=excluded.today""",
+                    (gid, uid, seconds + gain, day, today + gain),
+                )
+    return totals
+
+
+async def award_roles(g, totals):
+    gid = g.id
+    if (
+        not activity(gid, "role_rewards")
+        or gid in LOCKDOWN_IN_PROGRESS
+        or not g.me
+        or not g.me.guild_permissions.manage_roles
+    ):
+        return
+    if await asyncio.to_thread(is_lockdown_active, gid):
+        return
+    for level, rid in zip(activity(gid, "tiers"), activity(gid, "role_ids"), strict=True):
+        role = g.get_role(rid) if rid else None
+        if not role or not cosmetic_role(g, role):
+            continue
+        for uid, total in totals.items():
+            member = g.get_member(uid)
+            if (
+                not member
+                or member.bot
+                or role in member.roles
+                or total < level * 60 * activity(gid, "level_minutes")
+                or ("reward", gid, uid, rid) in COOLDOWN
+            ):
+                continue
+            if (
+                not activity(gid, "levels")
+                or not activity(gid, "role_rewards")
+                or (level, rid) not in zip(activity(gid, "tiers"), activity(gid, "role_ids"), strict=True)
+                or gid in LOCKDOWN_IN_PROGRESS
+                or not cosmetic_role(g, g.get_role(rid))
+            ):
+                break
+            try:
+                await member.add_roles(role, reason=f"Voice level {level}")
+            except discord.HTTPException as exc:
+                COOLDOWN[("reward", gid, uid, rid)] = time.time() + 1800
+                report("cosmetic reward", exc)
+
+
+@tasks.loop(seconds=30)
+async def voice_rewards():
+    if not bot.is_ready() or bot.is_closed():
+        VOICE_SAMPLES.clear()
+        return
+    now = int(time.monotonic())
+    day = int(time.time() // 86400)
+    active = set()
+    groups = {}
+    for cid, room in list(TEMP_VOICE_CACHE.items()):
+        gid = room["guild_id"]
+        vc = bot.get_channel(cid)
+        if not activity(gid, "levels") or not isinstance(vc, discord.VoiceChannel) or vc.guild.unavailable:
+            continue
+        ids = eligible_voice(vc)
+        active.update((gid, uid) for uid in ids)
+        groups.setdefault(gid, []).extend(sample_voice(gid, cid, ids, now))
+    for k in set(VOICE_SAMPLES) - active:
+        VOICE_SAMPLES.pop(k, None)
+    for gid, increments in groups.items():
+        guild = bot.get_guild(gid)
+        if increments and guild and activity(gid, "levels"):
+            try:
+                totals = await asyncio.to_thread(
+                    credit_voice, gid, increments, day, activity(gid, "daily_cap")
+                )
+                await award_roles(guild, totals)
+            except Exception as exc:
+                report("voice levels", exc)
+
+
+def reset_voice_interval(member, before, after):
+    if before.channel == after.channel and all(
+        getattr(before, k, None) == getattr(after, k, None) for k in ("self_deaf", "deaf", "suppress")
+    ):
+        return
+    gid = member.guild.id
+    VOICE_SAMPLES.pop((gid, member.id), None)
+    for vc in (before.channel, after.channel):
+        if vc and vc.id in TEMP_VOICE_CACHE and not eligible_voice(vc):
+            for m in vc.members:
+                VOICE_SAMPLES.pop((gid, m.id), None)
+
+
+async def show_level(i):
+    gid, uid = i.guild.id, i.user.id
+    require(activity(gid, "levels"), "Voice levels are disabled here.")
+    seconds, day, today, style = await asyncio.to_thread(level_progress, gid, uid)
+    step = activity(gid, "level_minutes")
+    level = seconds // (step * 60)
+    if day != int(time.time() // 86400):
+        today = 0
+    text = (
+        f"**Voice level {level}** · {seconds // 60} min total\n"
+        f"{step - (seconds // 60) % step} min to next level · {today // 60}/{activity(gid, 'daily_cap')} min today\n"
+        "Time counts with another listener in a custom room. The daily cap resets at 00:00 UTC."
+    )
+    if activity(gid, "role_rewards"):
+        for lv, rid in zip(activity(gid, "tiers"), activity(gid, "role_ids"), strict=True):
+            if rid:
+                text += f"\nLevel {lv} · <@&{rid}>"
+    if not activity(gid, "styles"):
+        return await i.response.send_message(text, ephemeral=True)
+    view = SafeView(timeout=150)
+    menu = discord.ui.Select(
+        placeholder="Room colour",
+        options=[
+            discord.SelectOption(label=name, value=name, default=name == style)
+            for name, lv in zip(ROOM_COLOURS, [0, *activity(gid, "tiers")], strict=True)
+            if lv <= level
+        ],
+    )
+
+    async def choose(j):
+        require(
+            j.user.id == uid and j.guild.id == gid and activity(gid, "levels") and activity(gid, "styles"),
+            "Reopen your level card.",
+        )
+        selected = menu.values[0]
+        total, *_ = await asyncio.to_thread(level_progress, gid, uid)
+        require(
+            selected in ROOM_COLOURS
+            and total
+            >= [0, *activity(gid, "tiers")][list(ROOM_COLOURS).index(selected)]
+            * 60
+            * activity(gid, "level_minutes"),
+            "This colour is locked.",
+        )
+        await asyncio.to_thread(
+            sql,
+            """INSERT INTO voice_levels(guild,member,style) VALUES(?,?,?)
+                ON CONFLICT(guild,member) DO UPDATE SET style=excluded.style""",
+            (gid, uid, selected),
+        )
+        VOICE_STYLES[(gid, uid)] = selected
+        for cid, r in list(TEMP_VOICE_CACHE.items()):
+            if r["guild_id"] == gid and r["owner_id"] == uid:
+                queue_refresh(cid)
+        await j.response.edit_message(content=f"Room colour · {selected}", view=None)
+
+    menu.callback = choose
+    view.add_item(menu)
+    unlocks = " · ".join(
+        f"{name} Lv. {tier}"
+        for name, tier in zip(list(ROOM_COLOURS)[1:], activity(gid, "tiers"), strict=True)
+    )
+    await i.response.send_message(text + "\n" + unlocks, view=view, ephemeral=True)
+
+
+@bot.tree.command(name="voice_level", description="View your voice level, rewards and room colours")
+async def voice_level_cmd(interaction: discord.Interaction):
+    await show_level(interaction)
+
+
+async def invite_member(i, cid, target, dm):
+    gid = i.guild.id
+    if dm:
+        require(activity(gid, "invite_dm"), "Invitation DMs are disabled.")
+    await i.response.defer(ephemeral=True, thinking=True)
+    async with vc_lock(cid):
+        vc, r = room_for(i, cid)
+        authorize(i, vc, r, "Permit")
+        member = i.guild.get_member(target.id) or await i.guild.fetch_member(target.id)
+        require(not member.bot and member.id != i.user.id, "Choose another member.")
+        if dm:
+            cooldown(("invite", gid, i.user.id), 15)
+            cooldown(("invite_target", cid, member.id), 300)
+        await change(i, vc, r, "Permit", member)
+        queue_refresh(cid)
+    feedback = f"Access granted to {member.mention}."
+    if dm:
+        try:
+            view = build_link_view("Join voice", f"https://discord.com/channels/{gid}/{cid}")
+            await member.send(
+                f"{discord.utils.escape_markdown(i.user.display_name)} invited you to {vc.mention} in {i.guild.name}.",
+                view=view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            feedback += " Invite sent."
+        except discord.HTTPException:
+            feedback += " Discord could not deliver the DM."
+    await i.followup.send(feedback, ephemeral=True)
+
+
+class RoomInvite(SafeView):
+    def __init__(self, vc, r, actor):
+        super().__init__(timeout=120)
+        self.cid = vc.id
+        self.gid = vc.guild.id
+        self.picker = discord.ui.UserSelect(placeholder="Choose a friend", row=0)
+        self.picker.callback = self.pick
+        self.add_item(self.picker)
+        if activity(self.gid, "links"):
+            room_button(self, 1, "Copy link", None, self.link)
+        if (
+            actor.id == r["owner_id"]
+            and activity(self.gid, "open_room")
+            and (r["cfg"]["locked"] or r["cfg"]["hidden"])
+        ):
+            room_button(self, 1, "Open to everyone", None, self.open_room, GREEN)
+
+    async def pick(self, i):
+        vc, r = room_for(i, self.cid)
+        authorize(i, vc, r, "Permit")
+        target = self.picker.values[0]
+        require(not target.bot and target.id != i.user.id, "Choose another member.")
+        view = SafeView(timeout=90)
+
+        async def send(j, dm):
+            await invite_member(j, self.cid, target, dm)
+
+        room_button(view, 0, "Grant access", None, partial(send, dm=False))
+        if activity(self.gid, "invite_dm"):
+            room_button(view, 0, "Grant & send DM", None, partial(send, dm=True), PRIMARY)
+        await i.response.edit_message(content=f"Invite <@{target.id}> to {vc.mention}?", view=view)
+
+    async def link(self, i):
+        vc, r = room_for(i, self.cid)
+        authorize(i, vc, r, "Permit")
+        require(activity(self.gid, "links"), "Room links are disabled.")
+        url = f"https://discord.com/channels/{self.gid}/{self.cid}"
+        await i.response.send_message(
+            f"Copy this server link. Room permissions still apply.\n{chr(96)}{url}{chr(96)}", ephemeral=True
+        )
+
+    async def open_room(self, i):
+        await run_action(i, self.cid, "Open room", replace=True)
+
+
+def add_post_actions(view):
+    for key, label in (("price", "Check value"), ("trade", "Calculator")):
+        btn = discord.ui.Button(
+            label=label, custom_id="price_action:" + key, row=1, style=PRIMARY if key == "price" else GRAY
+        )
+        btn.callback = partial(post_action, key)
+        view.add_item(btn)
+
+
+async def post_action(key, i):
+    require(activity(i.guild.id, "post_buttons"), "Value shortcuts are disabled.")
+    if key == "price":
+        return await i.response.send_modal(QuickValueLookupModal())
+    await calculator(i)
+
+
+class PostActions(SafeView):
+    def __init__(self):
+        super().__init__(timeout=None)
+        add_post_actions(self)
+
+
+def hourly_activity(db, gid, now):
+    day = int(now // 86400)
+    hour = int(now // 3600) % 24
+    series = [[0] * 24 for _ in range(2)]
+    for d, h, n in db.execute(
+        "SELECT day,hour,hits FROM usage_hours WHERE guild=? AND day BETWEEN ? AND ?", (gid, day - 1, day)
+    ):
+        series[day - d][h] = n
+    peak = max(max(row) for row in series) or 1
+
+    def line(values):
+        return "".join("▁▂▃▄▅▆▇█"[max(1, round(n * 7 / peak))] if n else "·" for n in values)
+
+    current, previous = series
+    chart = f"Today  {line(current[: hour + 1])}\nPrior  {line(previous)}\n       00    06    12    18 UTC"
+    if hour:
+        a, b = sum(current[:hour]), sum(previous[:hour])
+        comparison = f"Before {hour:02d}:00 · {a} today / {b} yesterday ({a - b:+d})"
+        since = int(get_bot_meta("hours_start") or 0)
+        if since and since > (day - 1) * 86400:
+            comparison += " · partial history"
+    else:
+        comparison = "No completed hours yet."
+    fence = chr(96) * 3
+    return f"{fence}\n{chart}\n{fence}\n{comparison}\nCommands, tracked controls and room entries."
+
+
+def record_hour(db, gid, metric, now, hits):
+    if not activity(gid, "hourly"):
+        return
+    if not metric.startswith(("cmd/", "button/")) and metric not in ("created", "guest", "return"):
+        return
+    day = int(now // 86400)
+    db.execute(
+        """INSERT INTO usage_hours(day,hour,guild,hits) VALUES(?,?,?,?)
+        ON CONFLICT(day,hour,guild) DO UPDATE SET hits=hits+excluded.hits""",
+        (day, int(now // 3600) % 24, gid, hits),
+    )
+    db.execute("DELETE FROM usage_hours WHERE day<?", (day - 29,))
+
+
 class ToolsAdmin(SafeView):
     def __init__(self, gid):
         super().__init__(timeout=300)
@@ -8311,6 +8972,11 @@ class ToolsAdmin(SafeView):
         room_button(self, 2, "Defaults", None, self.defaults, PRIMARY)
         room_button(self, 2, "Remove hub", None, self.remove)
         room_button(self, 2, "W/F/L filter", None, self.wfl)
+        room_button(self, 2, "Activity", None, self.activity_settings, PRIMARY)
+
+    async def activity_settings(self,i):
+        check_voice_admin(i,self.gid)
+        await i.response.send_message(activity_summary(self.gid),view=ActivityAdmin(self.gid),ephemeral=True)
 
     async def interaction_check(self, i):
         check_voice_admin(i, self.gid)
@@ -8381,6 +9047,8 @@ class QuickRoom(SafeView):
         if pref(gid, "games"):
             room_button(self, 2, "Watch Together", None, partial(handle.click, "Watch Together"))
         room_button(self, 2, "Report", None, partial(handle.click, "Call mod"))
+        if activity(gid,"levels"):
+            room_button(self,2,"My level",None,show_level)
 
     async def resize(self, cid, n, i):
         enabled(i.guild.id, "quick")
@@ -8562,6 +9230,8 @@ class AssistantHub(SafeView):
             "**Calculator** · Enter both sides to check a trade.",
             "**Rooms** · Join the lobby, then use /vc. More opens quick setup and settings.",
         ]
+        if activity(gid,"levels"):
+            tips.append("/voice_level · See voice rewards and choose your room colour.")
         for flag, tip in [
             ("compare", "/compare · Check two units side by side."),
             ("watch", "/watchlist · Manage price alerts."),
@@ -8996,7 +9666,7 @@ class ValueChangelogModal(SafeModal, title="Publish Value List Changes"):
         sent = await target_ch.send(
             content=content,
             embed=embed,
-            view=ValueChangelogVoteView(0, 0),
+            view=ValueChangelogVoteView(0, 0,interaction.guild.id),
             allowed_mentions=allowed,
         )
         updated_names = ", ".join(e["name"] for e in parsed)
@@ -9566,7 +10236,8 @@ async def reaction_role_require_cmd(interaction: discord.Interaction, message: s
 
 
 def record_usage(gid, uid, metric, hits=1):
-    day = int(time.time() // 86400)
+    now=time.time()
+    day = int(now // 86400)
     with get_db() as db:
         key = db.execute("SELECT meta_value FROM bot_meta WHERE meta_key='usage_key'").fetchone()[0]
         visitor = hashlib.blake2b(f"{gid}/{uid}".encode(), key=bytes.fromhex(key), digest_size=16).hexdigest()
@@ -9575,6 +10246,7 @@ def record_usage(gid, uid, metric, hits=1):
                       ON CONFLICT(day,guild,metric,visitor) DO UPDATE SET hits=hits+excluded.hits""",
             (day, gid, metric, visitor, hits),
         )
+        record_hour(db,gid,metric,now,hits)
         db.execute("DELETE FROM usage_daily WHERE day < ?", (day - 29,))
 
 
@@ -9602,7 +10274,7 @@ async def on_interaction(interaction):
     ):
         return
     key = interaction.data.get("custom_id", "")
-    if key.startswith(("hub:", "jtc3:", "jtc2:knock:", "val_hub:", "squad:", "unit:")):
+    if key.startswith(("hub:", "jtc3:", "jtc2:knock:", "val_hub:", "squad:", "unit:", "price_action:")):
         await track_usage(interaction.guild_id, interaction.user.id, "button/" + key)
 
 
@@ -9680,6 +10352,15 @@ def usage_report(gid):
                 f"{k[len(prefix) :].split(':')[-1]} · {v}" for k, v in counts.items() if k.startswith(prefix)
             ]
             embed.add_field(name=label + " · 30 days", value="\n".join(lines[:5]) or "No activity yet.")
+        if activity(gid,"wait_stats"):
+            samples=counts.get("guest_samples",0)
+            wait="No measured guest arrivals yet."
+            if samples:
+                mins,secs=divmod(round(counts.get("guest_seconds",0)/samples),60)
+                wait=f"{mins}m {secs:02d}s average · Rooms with guests · {samples}"
+            embed.add_field(name="Time to first guest · 30 days",value=wait,inline=False)
+        if activity(gid,"hourly"):
+            embed.add_field(name="Hourly activity · UTC",value=hourly_activity(db,gid,time.time()),inline=False)
     embed.set_footer(text="UTC calendar days • Unique users per period • No message content")
     return embed
 
@@ -9792,43 +10473,7 @@ async def ctx_invite_to_voice(interaction: discord.Interaction, member: discord.
             ephemeral=True,
         )
 
-    await interaction.response.defer(ephemeral=True,thinking=True)
-    async with vc_lock(target_vc.id):
-        vc,r = room_for(interaction,target_vc.id)
-        authorize(interaction,vc,r,"Permit")
-        await change(interaction,vc,r,"Permit",member)
-        queue_refresh(vc.id)
-    join_view = build_lfg_join_view(interaction.guild.id,target_vc.id)
-
-
-    join_view = build_lfg_join_view(interaction.guild.id, target_vc.id)
-
-    dm_sent = False
-    try:
-        dm_embed = SizedEmbed(
-            title="🔊 Private Voice Room Invite",
-            description=(
-                f"**{interaction.user.display_name}** invited you to join their private voice room in **{interaction.guild.name}**!\n"
-                f"**Room:** {target_vc.mention} (`{target_vc.name}`)"
-            ),
-            color=0x2ECC71,
-        )
-        await member.send(embed=dm_embed, view=join_view)
-        dm_sent = True
-    except Exception:
-        pass
-
-    if dm_sent:
-        await interaction.followup.send(
-            f"✅ Granted {member.mention} access to {target_vc.mention} and sent them a direct invite button!",
-            ephemeral=True,
-        )
-    else:
-        await interaction.followup.send(
-            f"✅ Granted {member.mention} access to {target_vc.mention}! *(Their DMs are closed — they can click below or join directly from the voice list)*",
-            view=join_view,
-            ephemeral=True,
-        )
+    await invite_member(interaction,target_vc.id,member,activity(interaction.guild.id,"invite_dm"))
 
 
 @bot.tree.context_menu(name="✏️ Edit Bot Post")
@@ -10254,7 +10899,7 @@ async def on_ready():
     if bot.get_guild(1553056911023153202):
         await asyncio.to_thread(apply_dec29_report)
         print("[Usage] Private stats ready")
-    print("[Tools] Hub, squads and collection ready")
+    print("[Tools] Activity, rewards and hourly reports ready")
     current_sig = compute_command_tree_signature()
     saved_sig = await asyncio.to_thread(get_bot_meta,"command_tree_sig")
     if current_sig != saved_sig and bot.guilds:
@@ -10307,7 +10952,11 @@ async def on_guild_emojis_update(guild: discord.Guild, before, after):
 
 @bot.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-    if member.bot or before.channel==after.channel:
+    if member.bot:
+        return
+    if activity(member.guild.id,"levels"):
+        reset_voice_interval(member,before,after)
+    if before.channel==after.channel:
         return
     g = member.guild
     if after.channel:
