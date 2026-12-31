@@ -729,6 +729,19 @@ class Checks(unittest.IsolatedAsyncioTestCase):
 
 
 class SuiteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_panel_switches_are_boolean(self):
+        gid = 7521
+        for panel in (b.ToolsAdmin, b.ActivityAdmin):
+            for option in panel(gid).children[0].options:
+                self.assertIsInstance(option.default, bool)
+        with patch.dict(b.VOICE_OPTIONS, {gid: {"tools": {"themes": False}}}):
+            self.assertFalse(b.pref(gid, "themes_enabled"))
+            self.assertIsInstance(b.pref(gid, "themes"), list)
+            opts = b.VOICE_OPTIONS[gid]["tools"]
+            opts.update(themes=["Duo"], themes_enabled=False)
+            self.assertEqual(b.pref(gid, "themes"), ["Duo"])
+            self.assertFalse(b.pref(gid, "themes_enabled"))
+
     async def test_tools_admin(self):
         gid = 751
         self.assertEqual(len(b.DefaultsModal(gid).to_components()), 5)

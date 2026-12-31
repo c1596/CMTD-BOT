@@ -8177,7 +8177,7 @@ FEATURES = {
     "wfl": "Hub · W/F/L",
     "room": "Hub · Create room",
     "quick": "Quick setup",
-    "themes": "Room themes",
+    "themes_enabled": "Room themes",
     "ghost": "Ghost mode",
     "presets": "Saved presets",
     "friends": "Trusted friends",
@@ -8205,7 +8205,14 @@ REQUEST_REPLIES = {}
 
 
 def pref(gid, key):
-    return VOICE_OPTIONS.get(gid, {}).get("tools", {}).get(key, DEFAULTS.get(key, True))
+    opts = VOICE_OPTIONS.get(gid, {}).get("tools", {})
+    # Older menus stored the toggle and the list under the same key.
+    if isinstance(opts.get("themes"), bool):
+        if key == "themes":
+            return DEFAULTS["themes"]
+        if key == "themes_enabled":
+            return opts.get(key, opts["themes"])
+    return opts.get(key, DEFAULTS.get(key, True))
 
 
 def enabled(gid, key):
@@ -9034,7 +9041,7 @@ class QuickRoom(SafeView):
                     partial(self.hide, vc.id),
                 )
             room_button(self, 1, "Settings", None, partial(handle.click, "Settings"))
-            if pref(gid, "themes"):
+            if pref(gid, "themes_enabled"):
                 menu = discord.ui.Select(
                     placeholder="Rename with a theme",
                     row=3,
@@ -9059,7 +9066,7 @@ class QuickRoom(SafeView):
 
     async def theme(self, cid, i):
         gid = i.guild.id
-        enabled(gid, "themes")
+        enabled(gid, "themes_enabled")
         theme = i.data["values"][0]
         require(theme in pref(gid, "themes"), "Reopen the menu.")
         await run_action(i, cid, "Rename", f"{theme} · {i.user.display_name}", replace=True)
